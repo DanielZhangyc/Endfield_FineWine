@@ -1,0 +1,351 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 74a9c72..3ad3d00 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -61,6 +61,7 @@
+ #ifdef __APPLE__
+ # include <CoreFoundation/CoreFoundation.h>
+ # include <copyfile.h>
++# include <sys/file.h>
+ # define LoadResource MacLoadResource
+ # define GetCurrentThread MacGetCurrentThread
+ # include <CoreServices/CoreServices.h>
+@@ -567,7 +568,7 @@ static char *extract_exe_name(const char *exe_path)
+  * The intention is that all links to the same wineloader will go in the same directory, and a different directory
+  * will be used if wineloader is updated or modified.
+  */
+-static char *create_tempdir(const char *wineloader_path)
++static char *create_tempdir(const char *wineloader_path, BOOL create)
+ {
+     char *str, *tmp, *ntdll, *p, *tempdir = malloc(MAX_PATH);
+     struct stat st;
+@@ -579,7 +580,7 @@ static char *create_tempdir(const char *wineloader_path)
+     if (stat(wineloader_path, &st))
+         goto fail;
+ 
+-    if (!asprintf(&str, "/winetemp-%llu-%llu-%lu-%lu/", st.st_ino, st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec))
++    if (asprintf(&str, "/winetemp-%llu-%llu-%lu-%lu/", st.st_ino, st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec) < 0)
+         goto fail;
+ 
+     n = strlcat(tempdir, str, MAX_PATH);
+@@ -587,8 +588,9 @@ static char *create_tempdir(const char *wineloader_path)
+     if (n >= MAX_PATH)
+         goto fail;
+ 
+-    /* mkdir may fail if the directory already exists but that's ok */
+-    mkdir(tempdir, 0700);
++    /* A fork child only looks up the bundle already published by its parent. */
++    if (!create) return tempdir;
++    if (mkdir(tempdir, 0700) && errno != EEXIST) goto fail;
+ 
+     ntdll = malloc( strlen(wineloader_path) + sizeof("/ntdll.so") );
+     strcpy( ntdll, wineloader_path );
+@@ -688,53 +690,158 @@ static int create_app_directory(const char *path)
+     return -1;
+ }
+ 
+-static char *create_preloader_link(const char *wineloader_path, const char *exe_name)
++static BOOL app_bundle_complete(const char *app, const char *exe_name, const struct stat *loader)
+ {
+-    char *tempdir = create_tempdir(wineloader_path), *app = NULL, *contents = NULL, *macos = NULL;
+-    char *linkpath = NULL, *temporary = NULL, *ntdll = NULL, *ntdll_temporary = NULL;
+-    int saved_errno;
++    struct stat st;
++    char *executable = NULL, *plist = NULL, *ntdll = NULL, target[sizeof("../../../ntdll.so")];
++    ssize_t length;
++    BOOL complete = FALSE;
++
++    if (asprintf(&executable, "%s/Contents/MacOS/%s", app, exe_name) < 0 ||
++        asprintf(&plist, "%s/Contents/Info.plist", app) < 0 ||
++        asprintf(&ntdll, "%s/Contents/MacOS/ntdll.so", app) < 0) goto done;
++    if (stat(executable, &st) || !S_ISREG(st.st_mode) || st.st_size != loader->st_size ||
++        !(st.st_mode & S_IXUSR)) goto done;
++    if (stat(plist, &st) || !S_ISREG(st.st_mode) || !st.st_size) goto done;
++    length = readlink(ntdll, target, sizeof(target));
++    if (length != sizeof("../../../ntdll.so") - 1 ||
++        memcmp(target, "../../../ntdll.so", length) || stat(ntdll, &st) || !S_ISREG(st.st_mode)) goto done;
++    complete = TRUE;
++done:
++    free(executable);
++    free(plist);
++    free(ntdll);
++    return complete;
++}
+ 
+-    if (!tempdir) return NULL;
+-    if (asprintf(&app, "%s%s.app", tempdir, exe_name) < 0 ||
+-        asprintf(&contents, "%s/Contents", app) < 0 ||
++/* Clean only the private, unpublished staging directory created by this call. */
++static int remove_staged_app_bundle(const char *app, const char *exe_name)
++{
++    char *contents = NULL, *macos = NULL, *executable = NULL, *plist = NULL, *ntdll = NULL;
++    int ret = -1, saved_errno;
++
++    if (asprintf(&contents, "%s/Contents", app) < 0 ||
+         asprintf(&macos, "%s/MacOS", contents) < 0 ||
+-        asprintf(&linkpath, "%s/%s", macos, exe_name) < 0 ||
+-        asprintf(&temporary, "%s.%d", linkpath, (int)getpid()) < 0 ||
+-        asprintf(&ntdll, "%s/ntdll.so", macos) < 0 ||
+-        asprintf(&ntdll_temporary, "%s.%d", ntdll, (int)getpid()) < 0) goto fail;
+-    if (create_app_directory(app) || create_app_directory(contents) || create_app_directory(macos)) goto fail;
+-    if (write_app_info(contents, exe_name)) goto fail;
+-
+-    /* Keep ntdll's canonical location, and hence Wine's bin/data paths, unchanged.
+-     * A real executable inside the bundle preserves its NSBundle path even when
+-     * the runtime and the user's temporary directory are on different volumes. */
+-    unlink(ntdll_temporary);
+-    if (symlink("../../../ntdll.so", ntdll_temporary) || rename(ntdll_temporary, ntdll)) goto fail;
+-    unlink(temporary);
+-    if (copyfile(wineloader_path, temporary, NULL, COPYFILE_ALL | COPYFILE_EXCL) ||
+-        rename(temporary, linkpath)) goto fail;
+-    free(tempdir);
+-    free(app);
++        asprintf(&executable, "%s/%s", macos, exe_name) < 0 ||
++        asprintf(&plist, "%s/Info.plist", contents) < 0 ||
++        asprintf(&ntdll, "%s/ntdll.so", macos) < 0) goto done;
++    if ((unlink(executable) && errno != ENOENT) || (unlink(plist) && errno != ENOENT) ||
++        (unlink(ntdll) && errno != ENOENT) || (rmdir(macos) && errno != ENOENT) ||
++        (rmdir(contents) && errno != ENOENT) || (rmdir(app) && errno != ENOENT)) goto done;
++    ret = 0;
++done:
++    saved_errno = errno;
+     free(contents);
+     free(macos);
+-    free(temporary);
++    free(executable);
++    free(plist);
+     free(ntdll);
+-    free(ntdll_temporary);
+-    return linkpath;
+-fail:
++    errno = saved_errno;
++    return ret;
++}
++
++/* Parent-only: CoreFoundation and copyfile must never run between fork and exec. */
++static int prepare_app_bundle(const char *wineloader_path, const char *exe_name)
++{
++    char *tempdir = NULL, *app = NULL, *lockpath = NULL, *staging = NULL;
++    char *contents = NULL, *macos = NULL, *executable = NULL, *ntdll = NULL;
++    struct stat loader;
++    int fd = -1, ret = -1, lock_ret, saved_errno;
++    BOOL staging_created = FALSE;
++
++    if (stat(wineloader_path, &loader) || !(tempdir = create_tempdir(wineloader_path, TRUE))) goto done;
++    if (asprintf(&app, "%s%s.app", tempdir, exe_name) < 0 ||
++        asprintf(&lockpath, "%s.lock", app) < 0) goto done;
++    if ((fd = open(lockpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600)) == -1) goto done;
++    do { lock_ret = flock(fd, LOCK_EX); } while (lock_ret && errno == EINTR);
++    if (lock_ret) goto done;
++
++    /* The loader's inode/size/mtime key makes a complete bundle immutable.
++     * Reusing it preserves the executable's identity and Rosetta's cache. */
++    if (app_bundle_complete(app, exe_name, &loader)) { ret = 0; goto done; }
++    if (!lstat(app, &loader)) { errno = EIO; goto done; }
++    if (errno != ENOENT) goto done;
++    if (stat(wineloader_path, &loader)) goto done;
++    if (asprintf(&staging, "%s.tmp.XXXXXX", app) < 0 || !mkdtemp(staging)) goto done;
++    staging_created = TRUE;
++    if (asprintf(&contents, "%s/Contents", staging) < 0 ||
++        asprintf(&macos, "%s/MacOS", contents) < 0 ||
++        asprintf(&executable, "%s/%s", macos, exe_name) < 0 ||
++        asprintf(&ntdll, "%s/ntdll.so", macos) < 0) goto done;
++    if (create_app_directory(contents) || create_app_directory(macos) ||
++        write_app_info(contents, exe_name) || symlink("../../../ntdll.so", ntdll) ||
++        copyfile(wineloader_path, executable, NULL, COPYFILE_ALL | COPYFILE_EXCL)) goto done;
++    if (!app_bundle_complete(staging, exe_name, &loader)) { errno = EIO; goto done; }
++    if (rename(staging, app)) goto done;
++    staging_created = FALSE;
++    ret = 0;
++done:
+     saved_errno = errno;
+-    if (temporary) unlink(temporary);
+-    if (ntdll_temporary) unlink(ntdll_temporary);
++    if (staging_created) remove_staged_app_bundle(staging, exe_name);
++    if (fd != -1) close(fd);
+     free(tempdir);
+     free(app);
++    free(lockpath);
++    free(staging);
+     free(contents);
+     free(macos);
+-    free(linkpath);
+-    free(temporary);
++    free(executable);
+     free(ntdll);
+-    free(ntdll_temporary);
+     errno = saved_errno;
+-    return NULL;
++    return ret;
++}
++
++/* Lookup never initializes CoreFoundation or copies an executable. */
++static char *create_preloader_link(const char *wineloader_path, const char *exe_name)
++{
++    char *tempdir = NULL, *app = NULL, *path = NULL;
++    struct stat loader;
++
++    if (stat(wineloader_path, &loader) || !(tempdir = create_tempdir(wineloader_path, FALSE))) goto done;
++    if (asprintf(&app, "%s%s.app", tempdir, exe_name) < 0) goto done;
++    if (!app_bundle_complete(app, exe_name, &loader)) { errno = ENOENT; goto done; }
++    if (asprintf(&path, "%s/Contents/MacOS/%s", app, exe_name) < 0) path = NULL;
++done:
++    free(tempdir);
++    free(app);
++    return path;
++}
++
++static int prepare_loader_bundle(const char *path, const char *name, BOOL optional)
++{
++    struct stat st;
++    char *loader;
++    int ret, saved_errno;
++
++#ifdef HAVE_WINE_PRELOADER
++    if (asprintf(&loader, "%s-preloader", path) < 0) return -1;
++#else
++    if (!(loader = strdup(path))) return -1;
++#endif
++    if (stat(loader, &st)) ret = optional && errno == ENOENT ? 0 : -1;
++    else ret = prepare_app_bundle(loader, name);
++    saved_errno = errno;
++    if (ret) ERR("cannot prepare application bundle for %s using loader %s: %s\n", name, loader, strerror(errno));
++    free(loader);
++    errno = saved_errno;
++    return ret;
++}
++
++static int prepare_loader_bundles(WORD machine, const char *image_path)
++{
++    char *name = extract_exe_name(image_path), *alternate = NULL;
++    int ret = 0;
++
++#ifndef HAVE_WINE_PRELOADER
++    if (!getenv("WINEDLLPATH")) { free(name); return 0; }
++#endif
++    if (!name) { errno = ENOMEM; return -1; }
++    alternate = get_alternate_wineloader(machine);
++    if (alternate) ret = prepare_loader_bundle(alternate, name, TRUE);
++    if (!ret) ret = prepare_loader_bundle(wineloader, name, FALSE);
++    free(alternate);
++    free(name);
++    return ret;
+ }
+ 
+ static void replace_wineloader_path_with_link(char **wineloader_path, const char *image_path)
+@@ -808,12 +915,15 @@ static void preloader_exec( char **argv, const char *image_path )
+ }
+ 
+ /* exec the appropriate wine loader for the specified machine */
+-static NTSTATUS loader_exec( char **argv, WORD machine, const char *image_path )
++static NTSTATUS loader_exec( char **argv, WORD machine, const char *image_path, BOOL prepare_app )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
+ 
+     putenv( noexec );
+ 
++#ifdef __APPLE__
++    if (prepare_app && prepare_loader_bundles(machine, image_path)) return errno_to_status(errno);
++#endif
+     if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, image_path );
+ 
+     argv[1] = strdup( wineloader );
+@@ -846,7 +956,18 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+     putenv( preloader_reserve );
+     putenv( socket_env );
+ 
+-    return loader_exec( argv, machine, image_path );
++    return loader_exec( argv, machine, image_path, FALSE );
++}
++
++/* Called in the spawning parent, before its first fork. */
++NTSTATUS prepare_wine_application( const struct pe_image_info *pe_info, const char *image_path )
++{
++#ifdef __APPLE__
++    WORD machine = pe_info->machine;
++    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = native_machine;
++    if (prepare_loader_bundles(machine, image_path)) return errno_to_status(errno);
++#endif
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -2664,7 +2785,7 @@ static void reexec_loader( int argc, char *argv[], char *extra_arg )
+     /* default to 32-bit loader to support 32-bit prefixes */
+     if (machine == IMAGE_FILE_MACHINE_AMD64) machine = IMAGE_FILE_MACHINE_I386;
+ 
+-    loader_exec( new_argv, machine, argv[0] );
++    loader_exec( new_argv, machine, argv[0], TRUE );
+     fatal_error( "could not exec the wine loader\n" );
+ }
+ 
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1f550a6..7733baf 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -847,7 +847,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     int stdin_fd = -1, stdout_fd = -1;
+     pid_t pid;
+     char **argv;
+-    char *image_path_name_a;
++    char *image_path_name_a = NULL;
+     int image_path_name_len;
+ 
+     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
+@@ -863,6 +863,19 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+                           winedebug, pe_info))
+         goto done;
+ 
++    /* Prepare native application metadata in the parent. CoreFoundation is not
++     * safe to initialize in the double-fork child of a multithreaded process. */
++    image_path_name_len = params->ImagePathName.Length / sizeof(WCHAR);
++    if (!(image_path_name_a = malloc(image_path_name_len * 3 + 1)))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    image_path_name_len = ntdll_wcstoumbs(params->ImagePathName.Buffer, image_path_name_len,
++                                          image_path_name_a, image_path_name_len * 3, FALSE);
++    image_path_name_a[image_path_name_len] = 0;
++    if ((status = prepare_wine_application(pe_info, image_path_name_a))) goto done;
++
+     if (!(pid = fork()))  /* child */
+     {
+         if (!(pid = fork()))  /* grandchild */
+@@ -888,16 +901,6 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+             }
+             argv = build_argv( &params->CommandLine, 2 );
+ 
+-            /* CW HACK 22144: Pass the real image name to the loader. */
+-            image_path_name_len = params->ImagePathName.Length / sizeof(WCHAR);
+-            if ((image_path_name_a = malloc( image_path_name_len * 3 + 1 )))
+-            {
+-                image_path_name_len = ntdll_wcstoumbs( params->ImagePathName.Buffer, image_path_name_len, image_path_name_a, image_path_name_len * 3, FALSE );
+-                image_path_name_a[image_path_name_len++] = 0;
+-            }
+-            else
+-                image_path_name_a = argv[2];
+-
+             /* CW Hack 24717: Promote specially prefixed PE variables into the Unix environment. */
+             {
+                 static const WCHAR cx_unixW[] = {'_','_','C','X','_','U','N','I','X','_',0};
+@@ -951,6 +954,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     else status = STATUS_NO_MEMORY;
+ 
+ done: /* CrossOver Hack 10523 */
++    free( image_path_name_a );
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+     return status;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 0c68ca4..a64953c 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -215,6 +215,7 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
+ extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path );
++extern NTSTATUS prepare_wine_application( const struct pe_image_info *pe_info, const char *image_path );
+ extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
+                               ANSI_STRING *exp_name, USHORT machine, SECTION_IMAGE_INFORMATION *info,
+                               void **module, SIZE_T *size, ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset );

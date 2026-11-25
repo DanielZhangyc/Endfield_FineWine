@@ -1,0 +1,50 @@
+From: Gryph Launcher contributors
+Subject: [PATCH] wintab32: Use a message-only window and DefWindowProcW.
+
+wintab32 creates a hidden top-level WS_POPUPWINDOW ("WineTabletClass")
+during DLL_PROCESS_ATTACH and returns 0 for all unhandled messages in
+TABLET_WindowProc without calling DefWindowProcW.
+
+On macOS, winemac.drv handles Dock Quit and Command+Q by enumerating the
+process's top-level windows with EnumWindows and sending WM_QUERYENDSESSION
+to each window. Because WineTabletClass is top-level and returns 0 (FALSE)
+to WM_QUERYENDSESSION, any application that loads wintab32.dll (such as
+Qt5-based game SDKs in Arknights and Endfield) has every macOS quit request
+silently vetoed.
+
+Create hwndDefault as a message-only window (HWND_MESSAGE) so it is excluded
+from top-level enumeration and does not create a hidden Cocoa window, and
+delegate unhandled messages in TABLET_WindowProc to DefWindowProcW.
+---
+diff --git a/dlls/wintab32/wintab32.c b/dlls/wintab32/wintab32.c
+--- a/dlls/wintab32/wintab32.c
++++ b/dlls/wintab32/wintab32.c
+@@ -74,7 +74,7 @@
+             DisableThreadLibraryCalls(hInstDLL);
+             TABLET_Register();
+             hwndDefault = CreateWindowW(L"WineTabletClass", L"Tablet",
+-                                        WS_POPUPWINDOW,0,0,0,0,0,0,hInstDLL,0);
++                                        0, 0, 0, 0, 0, HWND_MESSAGE, 0, hInstDLL, 0);
+             if (!hwndDefault)
+                 return FALSE;
+             break;
+@@ -116,7 +116,7 @@
+                                    (WPARAM)packet.pkSerialNumber,
+                                    (LPARAM)handler->handle, FALSE);
+                 }
+-                break;
++                return 0;
+             }
+         case WT_PROXIMITY:
+             {
+@@ -129,8 +129,8 @@
+                         TABLET_PostTabletMessage(handler, WT_PROXIMITY,
+                                                 (WPARAM)handler->handle, lParam, TRUE);
+                 }
+-                break;
++                return 0;
+             }
+     }
+-    return 0;
++    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+ }

@@ -1,0 +1,212 @@
+diff --git a/server/fd.c b/server/fd.c
+index f70bec3..172d718 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -632,9 +632,37 @@ static inline void main_loop_epoll(void)
+ 
+ static int kqueue_fd = -1;
+ 
++#ifdef __APPLE__
++#include "kqueue_precise.h"
++static int kqueue_precise_enabled;
++static struct precise_kqueue kqueue_precise;
++#endif
++
+ static inline void init_epoll(void)
+ {
++#ifdef __APPLE__
++    const char *value = getenv( "FINEWINE_KQUEUE_PRECISE_TIMEOUT" );
++#endif
+     kqueue_fd = kqueue();
++#ifdef __APPLE__
++    kqueue_precise_enabled = value && !strcmp( value, "1" );
++    kqueue_precise.fd = kqueue_fd;
++    if (kqueue_precise_enabled)
++        fprintf( stderr, "wineserver: precise kqueue timeout enabled (continuous, zero leeway)\n" );
++#endif
++}
++
++static int change_kqueue_events( const struct kevent *events, int count )
++{
++#ifdef __APPLE__
++    if (kqueue_precise_enabled)
++    {
++        int ret = precise_kqueue_changes( &kqueue_precise, events, count );
++        if (ret == -1) fatal_error( "precise kevent64 change: %s\n", strerror( errno ) );
++        return ret;
++    }
++#endif
++    return kevent( kqueue_fd, events, count, NULL, 0, NULL );
+ }
+ 
+ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+@@ -664,7 +692,7 @@ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+         ev[1].flags |= (events & POLLOUT) ? EV_ENABLE : EV_DISABLE;
+     }
+ 
+-    if (kevent( kqueue_fd, ev, 2, NULL, 0, NULL ) == -1)
++    if (change_kqueue_events( ev, 2 ) == -1)
+     {
+         if (errno == ENOMEM)  /* not enough memory, give up on kqueue */
+         {
+@@ -685,7 +713,7 @@ static inline void remove_epoll_user( struct fd *fd, int user )
+ 
+         EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, EV_DELETE, 0, 0, 0 );
+         EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0 );
+-        kevent( kqueue_fd, ev, 2, NULL, 0, NULL );
++        change_kqueue_events( ev, 2 );
+     }
+ }
+ 
+@@ -704,7 +732,17 @@ static inline void main_loop_epoll(void)
+         if (!active_users) break;  /* last user removed by a timeout */
+         if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
+ 
+-        ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
++#ifdef __APPLE__
++        if (kqueue_precise_enabled)
++        {
++            ret = precise_kqueue_wait( &kqueue_precise, events, ARRAY_SIZE( events ),
++                                      timeout == -1 ? NULL : &ts );
++            if (ret == -1 && errno != EINTR)
++                fatal_error( "precise kevent64 wait: %s\n", strerror( errno ) );
++        }
++        else
++#endif
++            ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+ 
+         set_current_time();
+ 
+diff --git a/server/kqueue_precise.h b/server/kqueue_precise.h
+new file mode 100644
+index 0000000..d31aa31
+--- /dev/null
++++ b/server/kqueue_precise.h
+@@ -0,0 +1,127 @@
++/* Experimental macOS kqueue timeout path. The queue must use kevent64 exclusively. */
++#ifndef __WINE_SERVER_KQUEUE_PRECISE_H
++#define __WINE_SERVER_KQUEUE_PRECISE_H
++
++#include <errno.h>
++#include <stdint.h>
++#include <sys/event.h>
++#include <time.h>
++
++struct precise_kqueue
++{
++    int fd;
++    int timer_armed;
++};
++
++/* Timer identifiers have their own filter namespace; FD identifiers may also be zero. */
++#define PRECISE_KQUEUE_TIMER_ID 0
++
++static inline int precise_kqueue_changes( struct precise_kqueue *queue,
++                                          const struct kevent *changes, int count )
++{
++    struct kevent64_s converted[2];
++    int i, ret;
++
++    if (count < 0 || count > 2)
++    {
++        errno = EINVAL;
++        return -1;
++    }
++    for (i = 0; i < count; ++i)
++        EV_SET64( &converted[i], changes[i].ident, changes[i].filter,
++                  changes[i].flags, changes[i].fflags, changes[i].data,
++                  (uintptr_t)changes[i].udata, 0, 0 );
++    for (i = 0; i < count; ++i)
++        if (changes[i].flags & EV_DELETE) break;
++    if (i == count)
++    {
++        /* ADD/ENABLE/DISABLE can be repeated if interruption follows a partial update. */
++        do ret = kevent64( queue->fd, converted, count, NULL, 0, 0, NULL );
++        while (ret == -1 && errno == EINTR);
++        return ret;
++    }
++    /* Deleting each filter separately avoids leaving the second filter behind when
++       the first was already deleted before an interrupted call returned. */
++    for (i = 0; i < count; ++i)
++    {
++        do ret = kevent64( queue->fd, &converted[i], 1, NULL, 0, 0, NULL );
++        while (ret == -1 && errno == EINTR);
++        if (ret == -1 && !((changes[i].flags & EV_DELETE) && errno == ENOENT)) return -1;
++    }
++    return 0;
++}
++
++static inline int precise_kqueue_cancel( struct precise_kqueue *queue )
++{
++    struct kevent64_s change;
++
++    if (!queue->timer_armed) return 0;
++    EV_SET64( &change, PRECISE_KQUEUE_TIMER_ID, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0 );
++    /* An interrupted syscall may already have consumed the one-shot event. */
++    if (kevent64( queue->fd, &change, 1, NULL, 0, 0, NULL ) == -1 && errno != ENOENT)
++        return -1;
++    queue->timer_armed = 0;
++    return 0;
++}
++
++static inline int precise_kqueue_wait( struct precise_kqueue *queue, struct kevent *events,
++                                       int capacity, const struct timespec *timeout )
++{
++    struct kevent64_s change, ready[128];
++    const struct timespec *wait_timeout = NULL;
++    int ret, i, count = 0;
++    int64_t nanoseconds;
++
++    if (capacity < 1 || capacity > 128)
++    {
++        errno = EINVAL;
++        return -1;
++    }
++    if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000))
++    {
++        errno = EINVAL;
++        return -1;
++    }
++    if (!timeout || (!timeout->tv_sec && !timeout->tv_nsec))
++    {
++        if (precise_kqueue_cancel( queue ) == -1) return -1;
++        wait_timeout = timeout;
++    }
++    else
++    {
++        if (timeout->tv_sec > (INT64_MAX - timeout->tv_nsec) / 1000000000)
++        {
++            errno = EOVERFLOW;
++            return -1;
++        }
++        nanoseconds = (int64_t)timeout->tv_sec * 1000000000 + timeout->tv_nsec;
++        EV_SET64( &change, PRECISE_KQUEUE_TIMER_ID, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
++                  NOTE_NSECONDS | NOTE_CRITICAL | NOTE_LEEWAY | NOTE_MACH_CONTINUOUS_TIME,
++                  nanoseconds, 0, 0, 0 );
++        /* Keep this set on EINTR: registration may have taken effect already. */
++        queue->timer_armed = 1;
++        if (kevent64( queue->fd, &change, 1, NULL, 0, 0, NULL ) == -1) return -1;
++    }
++
++    ret = kevent64( queue->fd, NULL, 0, ready, capacity, 0, wait_timeout );
++    if (ret == -1) return -1;
++    for (i = 0; i < ret; ++i)
++    {
++        if (ready[i].filter == EVFILT_TIMER && ready[i].ident == PRECISE_KQUEUE_TIMER_ID)
++        {
++            if (ready[i].flags & EV_ERROR)
++            {
++                errno = ready[i].data ? ready[i].data : EIO;
++                return -1;
++            }
++            queue->timer_armed = 0;
++            continue;
++        }
++        EV_SET( &events[count], ready[i].ident, ready[i].filter, ready[i].flags,
++                ready[i].fflags, ready[i].data, (void *)(uintptr_t)ready[i].udata );
++        ++count;
++    }
++    return count;
++}
++
++#endif

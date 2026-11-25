@@ -1,0 +1,20 @@
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -262,4 +262,16 @@
+             ERR( "invalid frame %p (%p-%p)\n", (void *)dispatch.EstablisherFrame,
+                  NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
++            ERR( "invalid-frame-context exception code=%08lx flags=%08lx address=%p parameters=%lu\n",
++                 rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, rec->NumberParameters );
++            if (rec->NumberParameters > 0)
++                ERR( "invalid-frame-context information[0]=%I64x\n", rec->ExceptionInformation[0] );
++            if (rec->NumberParameters > 1)
++                ERR( "invalid-frame-context information[1]=%I64x\n", rec->ExceptionInformation[1] );
++            ERR( "invalid-frame-context original rip=%I64x rsp=%I64x rbp=%I64x\n",
++                 orig_context->Rip, orig_context->Rsp, orig_context->Rbp );
++            ERR( "invalid-frame-context dispatch control_pc=%I64x image_base=%I64x establisher_frame=%I64x handler=%p\n",
++                 dispatch.ControlPc, dispatch.ImageBase, dispatch.EstablisherFrame, dispatch.LanguageHandler );
++            ERR( "invalid-frame-context unwound rip=%I64x rsp=%I64x rbp=%I64x\n",
++                 context.Rip, context.Rsp, context.Rbp );
+             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+             break;

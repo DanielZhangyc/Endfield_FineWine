@@ -1,0 +1,46 @@
+From: Gryph Launcher contributors
+Subject: [PATCH] winemac: Defer display-dependent queries during main-thread waits.
+
+ChangeDisplaySettings holds win32u's non-recursive display_lock while
+macdrv_set_display_mode waits in OnMainThread. Processing QUERY_RESIZE_START
+there reenters the same lock through sync_window_min_max_info and monitor
+DPI lookup. A real GUI-thread current-mode loop plus native fullscreen
+reproduces this deadlock. QUERY_MIN_MAX_INFO uses the same DPI lookup.
+
+Use the existing non-preempting query path for these three requests. The
+normal Wine event loop still handles them; OnMainThread only services the
+ordinary QUERY_EVENT class while its caller may hold display_lock.
+
+This addresses the reproduced process-local reentry. It does not establish
+the owner or cause of the earlier game's display_device_init mutex wait.
+---
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1291,7 +1291,7 @@
+         query->type = QUERY_RESIZE_START;
+         query->window = (macdrv_window)[self retain];
+ 
+-        [self.queue query:query timeout:0.3];
++        [self.queue query:query timeout:0.3 flags:WineQueryNoPreemptWait];
+         macdrv_release_query(query);
+     }
+ 
+@@ -3015,7 +3015,7 @@
+         query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+         query->window = (macdrv_window)[self retain];
+-        [self.queue query:query timeout:0.5];
++        [self.queue query:query timeout:0.5 flags:WineQueryNoPreemptWait];
+         macdrv_release_query(query);
+ 
+         size = [self contentMaxSize];
+@@ -3323,7 +3323,7 @@
+         query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+         query->window = (macdrv_window)[self retain];
+-        [self.queue query:query timeout:0.5];
++        [self.queue query:query timeout:0.5 flags:WineQueryNoPreemptWait];
+         macdrv_release_query(query);
+ 
+         currentContentRect = [self contentRectForFrameRect:[self frame]];

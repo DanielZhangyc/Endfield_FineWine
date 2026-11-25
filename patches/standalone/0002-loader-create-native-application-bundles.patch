@@ -1,0 +1,173 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 5452ecc..f8af343 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -60,6 +60,7 @@
+ #endif
+ #ifdef __APPLE__
+ # include <CoreFoundation/CoreFoundation.h>
++# include <copyfile.h>
+ # define LoadResource MacLoadResource
+ # define GetCurrentThread MacGetCurrentThread
+ # include <CoreServices/CoreServices.h>
+@@ -611,29 +612,128 @@ fail:
+ }
+ 
+ 
+-static char *create_preloader_link(const char *wineloader_path, const char *exe_name)
++static int write_app_info(const char *contents, const char *exe_name)
++{
++    static const char prefix[] = "dev.yuchenzhang.gryphlauncher.wine.";
++    static const char hex[] = "0123456789abcdef";
++    CFStringRef name = NULL, identifier = NULL;
++    CFDictionaryRef dictionary = NULL;
++    CFDataRef data = NULL;
++    char *bundle_id, *p, *path = NULL, *temporary = NULL;
++    const unsigned char *c;
++    FILE *file = NULL;
++    size_t length;
++    int ret = -1, saved_errno;
++
++    /* Keep ordinary executable names readable and encode other UTF-8 bytes into
++     * valid bundle identifier characters. Case folding matches Windows names. */
++    if (!(bundle_id = malloc(sizeof(prefix) + 3 * strlen(exe_name)))) return -1;
++    memcpy(bundle_id, prefix, sizeof(prefix) - 1);
++    p = bundle_id + sizeof(prefix) - 1;
++    for (c = (const unsigned char *)exe_name; *c; c++)
++    {
++        if (*c >= 'A' && *c <= 'Z') *p++ = *c - 'A' + 'a';
++        else if ((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9')) *p++ = *c;
++        else { *p++ = '-'; *p++ = hex[*c >> 4]; *p++ = hex[*c & 15]; }
++    }
++    *p = 0;
++    name = CFStringCreateWithCString(NULL, exe_name, kCFStringEncodingUTF8);
++    identifier = CFStringCreateWithCString(NULL, bundle_id, kCFStringEncodingUTF8);
++    free(bundle_id);
++    if (!name || !identifier) { errno = EINVAL; goto done; }
++    {
++        const void *keys[] = { CFSTR("CFBundleExecutable"), CFSTR("CFBundleIdentifier"),
++            CFSTR("CFBundleName"), CFSTR("CFBundleDisplayName"), CFSTR("CFBundlePackageType"),
++            CFSTR("CFBundleInfoDictionaryVersion"), CFSTR("CFBundleVersion"),
++            CFSTR("CFBundleShortVersionString"), CFSTR("NSPrincipalClass"), CFSTR("LSUIElement") };
++        const void *values[] = { name, identifier, name, name, CFSTR("APPL"), CFSTR("6.0"),
++            CFSTR(PACKAGE_VERSION), CFSTR(PACKAGE_VERSION), CFSTR("WineApplication"), kCFBooleanTrue };
++        dictionary = CFDictionaryCreate(NULL, keys, values, ARRAY_SIZE(keys),
++                                         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    }
++    if (!dictionary) { errno = ENOMEM; goto done; }
++    data = CFPropertyListCreateData(NULL, dictionary, kCFPropertyListXMLFormat_v1_0, 0, NULL);
++    if (!data) { errno = EINVAL; goto done; }
++    length = CFDataGetLength(data);
++    if (asprintf(&path, "%s/Info.plist", contents) < 0 ||
++        asprintf(&temporary, "%s.%d", path, (int)getpid()) < 0) goto done;
++    if (!(file = fopen(temporary, "wb"))) goto done;
++    if (fwrite(CFDataGetBytePtr(data), 1, length, file) != length) goto done;
++    if (fclose(file)) { file = NULL; goto done; }
++    file = NULL;
++    if (rename(temporary, path)) goto done;
++    ret = 0;
++done:
++    saved_errno = errno;
++    if (file) fclose(file);
++    if (ret && temporary) unlink(temporary);
++    if (data) CFRelease(data);
++    if (dictionary) CFRelease(dictionary);
++    if (identifier) CFRelease(identifier);
++    if (name) CFRelease(name);
++    free(temporary);
++    free(path);
++    errno = saved_errno;
++    return ret;
++}
++
++static int create_app_directory(const char *path)
+ {
+     struct stat st;
+-    char *linkpath = create_tempdir(wineloader_path);
+-
+-    if (!linkpath)
+-        return NULL;
+-
+-    if (strlcat(linkpath, exe_name, MAX_PATH) >= MAX_PATH)
+-        goto fail;
+-
+-    /* If the link already exists, use it (if it's in this dir, it points to the right place). */
+-    if (!stat(linkpath, &st))
+-        return linkpath;
+ 
+-    /* Try a hard link first, to avoid the little "alias" arrow that the Dock puts on the icon.
+-     * But if that fails, fall back to a symlink.
+-     */
+-    if (!link(wineloader_path, linkpath) || !symlink(wineloader_path, linkpath))
+-        return linkpath;
++    if (!mkdir(path, 0700)) return 0;
++    if (errno != EEXIST || stat(path, &st)) return -1;
++    if (S_ISDIR(st.st_mode)) return 0;
++    errno = ENOTDIR;
++    return -1;
++}
+ 
++static char *create_preloader_link(const char *wineloader_path, const char *exe_name)
++{
++    char *tempdir = create_tempdir(wineloader_path), *app = NULL, *contents = NULL, *macos = NULL;
++    char *linkpath = NULL, *temporary = NULL, *ntdll = NULL, *ntdll_temporary = NULL;
++    int saved_errno;
++
++    if (!tempdir) return NULL;
++    if (asprintf(&app, "%s%s.app", tempdir, exe_name) < 0 ||
++        asprintf(&contents, "%s/Contents", app) < 0 ||
++        asprintf(&macos, "%s/MacOS", contents) < 0 ||
++        asprintf(&linkpath, "%s/%s", macos, exe_name) < 0 ||
++        asprintf(&temporary, "%s.%d", linkpath, (int)getpid()) < 0 ||
++        asprintf(&ntdll, "%s/ntdll.so", macos) < 0 ||
++        asprintf(&ntdll_temporary, "%s.%d", ntdll, (int)getpid()) < 0) goto fail;
++    if (create_app_directory(app) || create_app_directory(contents) || create_app_directory(macos)) goto fail;
++    if (write_app_info(contents, exe_name)) goto fail;
++
++    /* Keep ntdll's canonical location, and hence Wine's bin/data paths, unchanged.
++     * A real executable inside the bundle preserves its NSBundle path even when
++     * the runtime and the user's temporary directory are on different volumes. */
++    unlink(ntdll_temporary);
++    if (symlink("../../../ntdll.so", ntdll_temporary) || rename(ntdll_temporary, ntdll)) goto fail;
++    unlink(temporary);
++    if (copyfile(wineloader_path, temporary, NULL, COPYFILE_ALL | COPYFILE_EXCL) ||
++        rename(temporary, linkpath)) goto fail;
++    free(tempdir);
++    free(app);
++    free(contents);
++    free(macos);
++    free(temporary);
++    free(ntdll);
++    free(ntdll_temporary);
++    return linkpath;
+ fail:
++    saved_errno = errno;
++    if (temporary) unlink(temporary);
++    if (ntdll_temporary) unlink(ntdll_temporary);
++    free(tempdir);
++    free(app);
++    free(contents);
++    free(macos);
+     free(linkpath);
++    free(temporary);
++    free(ntdll);
++    free(ntdll_temporary);
++    errno = saved_errno;
+     return NULL;
+ }
+ 
+@@ -643,11 +743,9 @@ static void replace_wineloader_path_with_link(char **wineloader_path, const char
+     if (app_name)
+     {
+         char *preloader_path = create_preloader_link(*wineloader_path, app_name);
+-        if (preloader_path)
+-        {
+-            free(*wineloader_path);
+-            *wineloader_path = preloader_path;
+-        }
++        if (!preloader_path) fatal_error("cannot create application bundle for %s: %s\n", app_name, strerror(errno));
++        free(*wineloader_path);
++        *wineloader_path = preloader_path;
+ 
+         /* Pass the app name to the preloader through an env var. */
+         setenv("WINEPRELOADERAPPNAME", app_name, 1);

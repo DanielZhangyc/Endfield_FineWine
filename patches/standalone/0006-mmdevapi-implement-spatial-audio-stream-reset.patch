@@ -1,0 +1,36 @@
+From 50b2b383184b2041b8697ae9276cac12af89856a Mon Sep 17 00:00:00 2001
+From: Paul Gofman
+Date: Fri, 19 Jun 2026 17:35:57 -0600
+Subject: [PATCH] mmdevapi: Implement SAORS_Reset().
+
+Upstream: https://github.com/wine-mirror/wine/commit/50b2b383184b2041b8697ae9276cac12af89856a
+License: LGPL-2.1-or-later, as in dlls/mmdevapi/spatialaudio.c.
+
+Backport only the original SAORS_Reset() implementation. Runtime validation
+is kept in the separate spatial-audio smoke probe.
+
+---
+ dlls/mmdevapi/spatialaudio.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+index 55f0c2d6772d..864b33136e66 100644
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -379,8 +379,14 @@ static HRESULT WINAPI SAORS_Stop(ISpatialAudioObjectRenderStream *iface)
+ static HRESULT WINAPI SAORS_Reset(ISpatialAudioObjectRenderStream *iface)
+ {
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+-    FIXME("(%p)->()\n", This);
+-    return E_NOTIMPL;
++    HRESULT hr;
++
++    TRACE("(%p)->()\n", This);
++
++    hr = IAudioClient_Reset(This->client);
++    if (hr == AUDCLNT_E_NOT_STOPPED)
++        return SPTLAUDCLNT_E_STREAM_NOT_STOPPED;
++    return hr;
+ }
+ 
+ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface,

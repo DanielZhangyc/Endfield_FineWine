@@ -1,0 +1,32 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index f8af343..74a9c72 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -742,8 +742,25 @@ static void replace_wineloader_path_with_link(char **wineloader_path, const char
+     char *app_name = extract_exe_name(image_path);
+     if (app_name)
+     {
+-        char *preloader_path = create_preloader_link(*wineloader_path, app_name);
+-        if (!preloader_path) fatal_error("cannot create application bundle for %s: %s\n", app_name, strerror(errno));
++        struct stat st;
++        char *preloader_path;
++
++        /* Architecture selection deliberately tries a loader that may not be
++         * installed. Keep that candidate for execv() to reject before the
++         * caller tries the actual loader; bundle I/O errors remain fatal. */
++        if (stat(*wineloader_path, &st))
++        {
++            if (errno == ENOENT)
++            {
++                free(app_name);
++                return;
++            }
++            fatal_error("cannot inspect loader %s for %s: %s\n", *wineloader_path, app_name, strerror(errno));
++        }
++        preloader_path = create_preloader_link(*wineloader_path, app_name);
++        if (!preloader_path)
++            fatal_error("cannot create application bundle for %s using loader %s: %s\n",
++                        app_name, *wineloader_path, strerror(errno));
+         free(*wineloader_path);
+         *wineloader_path = preloader_path;
+ 

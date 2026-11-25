@@ -1,0 +1,437 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index d3f981a..8a55289 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -32,11 +32,19 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <ostream>
++#include <memory>
+ 
+ #import <Metal/Metal.h>
+ 
+ class MVKCommandEncoder;
+ class MVKPipelineCache;
++class MVKPipelineCacheDiagnostics;
++
++struct MVKPipelineCompileDiagnosticTiming {
++	uint64_t startNs = 0;
++	uint64_t endNs = 0;
++	uint64_t threadID = 0;
++};
+ 
+ struct MVKShaderImplicitRezBinding {
+ 	uint32_t stages[kMVKShaderStageCount];
+@@ -499,8 +507,10 @@ public:
+ 	VkResult mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
+ 
+ 	/** Records a pipeline for background replay on subsequent cache loads. */
+-	void recordPipeline(MTLRenderPipelineDescriptor* plDesc);
+-	void recordPipeline(MTLComputePipelineDescriptor* plDesc);
++	MVKPipelineCompileDiagnosticTiming beginPipelineCompileDiagnostics();
++	void endPipelineCompileDiagnostics(MVKPipelineCompileDiagnosticTiming& timing);
++	void recordPipeline(MTLRenderPipelineDescriptor* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled);
++	void recordPipeline(MTLComputePipelineDescriptor* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled);
+ 
+ #pragma mark Construction
+ 
+@@ -520,8 +530,8 @@ protected:
+ 	void startBackgroundWork(std::vector<MVKShaderLibrary*> shLibs);
+ 	void replayPipeline(const std::string& recipe);
+ 	bool areAttachmentFormatsSupported(MTLRenderPipelineDescriptor* plDesc);
+-	id<MTLFunction> newReplayFunction(const char* pRecipe, uint32_t size);
+-	template <class D> void addPipelineRecipe(D* plDesc);
++	id<MTLFunction> newReplayFunction(const char* pRecipe, uint32_t size, const char** diagnosticFailure = nullptr);
++	template <class D> void addPipelineRecipe(D* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled);
+ 	std::unique_lock<std::mutex> lockCache();
+ 
+ 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
+@@ -534,6 +544,7 @@ protected:
+ 	std::atomic<bool> _stopBackgroundWork = false;
+ 	bool _isExternallySynchronized = false;
+ 	bool _isMergeInternallySynchronized = false;
++	std::unique_ptr<MVKPipelineCacheDiagnostics> _cacheDiagnostics;
+ };
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 844b906..552eb60 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -27,6 +27,11 @@
+ #include "mvk_datatypes.hpp"
+ #include <sys/stat.h>
+ #include <sstream>
++#include <cinttypes>
++#include <cstdio>
++#include <pthread.h>
++#include <string_view>
++#include <unistd.h>
+ 
+ #ifndef MVK_USE_CEREAL
+ #define MVK_USE_CEREAL (1)
+@@ -43,6 +48,144 @@ using namespace std;
+ using namespace mvk;
+ using namespace SPIRV_CROSS_NAMESPACE;
+ 
++// Only instantiated with performanceTracking enabled. The immutable snapshot is
++// shared with the existing replay workers, so string_view keys survive recording
++// new recipes and vector reallocation in the live pipeline cache.
++class MVKPipelineCacheDiagnostics {
++public:
++	struct Observation {
++		bool slow = false;
++		const void* cache = nullptr;
++		uint64_t key = 0;
++		size_t bytes = 0;
++		bool encoded = false;
++		const char* state = "unkeyed";
++		uint64_t replayStartNs = 0, replayFinishNs = 0;
++		const char* outcome = "none";
++		MVKPipelineCompileDiagnosticTiming timing;
++	};
++
++	explicit MVKPipelineCacheDiagnostics(const void* cache) : _cache(cache) {}
++
++	void setLoadedRecipes(shared_ptr<vector<string>> recipes, bool scheduled) {
++		lock_guard<mutex> lock(_lock);
++		_recipes = std::move(recipes);
++		for (const auto& recipe : *_recipes) {
++			_entries.emplace(string_view(recipe), ReplayHistory{scheduled});
++		}
++	}
++
++	void replayStarted(const string& recipe) {
++		lock_guard<mutex> lock(_lock);
++		auto& entry = _entries.at(string_view(recipe));
++		entry.startNs = mvkGetRuntimeNanoseconds();
++		++_counts.replayStarted;
++	}
++
++	void replayFinished(const string& recipe, const char* failure) {
++		lock_guard<mutex> lock(_lock);
++		auto& entry = _entries.at(string_view(recipe));
++		entry.finishNs = mvkGetRuntimeNanoseconds();
++		entry.failed = failure != nullptr;
++		if (failure) { ++_failures[failure]; }
++		else { ++_counts.replaySucceeded; }
++	}
++
++	Observation foreground(const string& recipe, bool encoded, const char* outcome,
++					const MVKPipelineCompileDiagnosticTiming& timing) {
++		const bool slow = timing.startNs && timing.endNs >= timing.startNs &&
++						  timing.endNs - timing.startNs > 20ull * 1000 * 1000;
++		const char* state = encoded ? "absent" : "unkeyed";
++		uint64_t replayStartNs = 0, replayFinishNs = 0;
++		{
++			lock_guard<mutex> lock(_lock);
++			++_outcomes[outcome];
++			if (slow) {
++				++_counts.slowForeground;
++				if (encoded) {
++					auto found = _entries.find(string_view(recipe)); // Full byte equality, not hash equality.
++					if (found != _entries.end()) {
++						const auto& entry = found->second;
++						replayStartNs = entry.startNs;
++						replayFinishNs = entry.finishNs;
++						if (!entry.scheduled) { state = "disabled"; }
++						else if (!entry.startNs || entry.startNs > timing.startNs) { state = "queued"; }
++						else if (!entry.finishNs || entry.finishNs > timing.startNs) { state = "running"; }
++						else { state = entry.failed ? "failed" : "succeeded"; }
++					}
++				}
++			}
++		}
++		return {slow, _cache, slow && encoded ? stableKey(recipe) : 0, recipe.size(), encoded,
++				state, replayStartNs, replayFinishNs, outcome, timing};
++	}
++
++	// Called after the pipeline cache lock has been released, including on early returns.
++	static void logSlow(const Observation& observation) {
++		if (observation.slow) {
++			const auto& timing = observation.timing;
++			fprintf(stderr, "[finewine-pso-diag] v=1 phase=slow pid=%d tid=%" PRIu64
++					" cache=%p key=%016" PRIx64 " bytes=%zu encoded=%u start_ns=%" PRIu64
++					" end_ns=%" PRIu64 " duration_ms=%.3f warmup_at_start=%s"
++					" replay_start_ns=%" PRIu64 " replay_finish_ns=%" PRIu64 " outcome=%s\n",
++					getpid(), timing.threadID, observation.cache, observation.key, observation.bytes, unsigned(observation.encoded),
++					timing.startNs, timing.endNs, double(timing.endNs - timing.startNs) / 1e6, observation.state,
++					observation.replayStartNs, observation.replayFinishNs, observation.outcome);
++		}
++	}
++
++	void logSummary(const char* phase) {
++		Counts counts;
++		size_t loaded;
++		unordered_map<string, uint64_t> outcomes, failures;
++		{
++			lock_guard<mutex> lock(_lock);
++			counts = _counts;
++			loaded = _entries.size();
++			outcomes = _outcomes;
++			failures = _failures;
++		}
++		fprintf(stderr, "[finewine-pso-diag] v=1 phase=%s pid=%d cache=%p now_ns=%" PRIu64
++				" snapshot=compile_start_from_transition_times loaded=%zu started=%" PRIu64
++				" succeeded=%" PRIu64 " slow_foreground=%" PRIu64
++				" record_accepted=%" PRIu64 " duplicate=%" PRIu64 " missing_function_recipe=%" PRIu64
++				" encode_failed=%" PRIu64 " roundtrip_mismatch=%" PRIu64 " compile_failed=%" PRIu64
++				" replay_decode_failed=%" PRIu64 " replay_missing_library=%" PRIu64
++				" replay_invalid_specialization=%" PRIu64 " replay_function_failed=%" PRIu64
++				" replay_unsupported_format=%" PRIu64 " replay_metal_failed=%" PRIu64 "\n",
++				phase, getpid(), _cache, mvkGetRuntimeNanoseconds(), loaded, counts.replayStarted,
++				counts.replaySucceeded, counts.slowForeground, outcomes["accepted"], outcomes["duplicate"],
++				outcomes["missing_function_recipe"], outcomes["encode_failed"], outcomes["roundtrip_mismatch"],
++				outcomes["compile_failed"], failures["decode_failed"], failures["missing_library"],
++				failures["invalid_specialization"], failures["function_failed"],
++				failures["unsupported_format"], failures["metal_failed"]);
++	}
++
++private:
++	static uint64_t stableKey(const string& recipe) {
++		uint64_t hash = 14695981039346656037ull;
++		for (unsigned char byte : recipe) { hash = (hash ^ byte) * 1099511628211ull; }
++		return hash;
++	}
++	struct ReplayHistory {
++		bool scheduled;
++		uint64_t startNs = 0;
++		uint64_t finishNs = 0;
++		bool failed = false;
++	};
++	struct Counts {
++		uint64_t replayStarted = 0;
++		uint64_t replaySucceeded = 0;
++		uint64_t slowForeground = 0;
++	};
++	const void* _cache;
++	mutex _lock;
++	shared_ptr<vector<string>> _recipes;
++	unordered_map<string_view, ReplayHistory> _entries;
++	unordered_map<string, uint64_t> _outcomes, _failures;
++	Counts _counts;
++};
++
+ 
+ #pragma mark - MVKPipelineLayout
+ 
+@@ -999,10 +1142,12 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
+ 																	 id<MTLRenderPipelineState>& plState) {
+ 	if ( !plState ) {
+ 		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
++		auto timing = _pipelineCache ? _pipelineCache->beginPipelineCompileDiagnostics() : MVKPipelineCompileDiagnosticTiming{};
+ 		plState = plc->newMTLRenderPipelineState(plDesc);	// retained
++		if (_pipelineCache) { _pipelineCache->endPipelineCompileDiagnostics(timing); }
+ 		plc->destroy();
+ 		if ( !plState ) { _hasValidMTLPipelineStates = false; }
+-		else if (_pipelineCache) { _pipelineCache->recordPipeline(plDesc); }
++		if (_pipelineCache) { _pipelineCache->recordPipeline(plDesc, timing, plState != nil); }
+ 	}
+ 	return plState;
+ }
+@@ -1013,10 +1158,12 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLCompute
+ 																	  const char* compilerType) {
+ 	if ( !plState ) {
+ 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, compilerType);
++		auto timing = _pipelineCache ? _pipelineCache->beginPipelineCompileDiagnostics() : MVKPipelineCompileDiagnosticTiming{};
+ 		plState = plc->newMTLComputePipelineState(plDesc);	// retained
++		if (_pipelineCache) { _pipelineCache->endPipelineCompileDiagnostics(timing); }
+ 		plc->destroy();
+ 		if ( !plState ) { _hasValidMTLPipelineStates = false; }
+-		else if (_pipelineCache) { _pipelineCache->recordPipeline(plDesc); }
++		if (_pipelineCache) { _pipelineCache->recordPipeline(plDesc, timing, plState != nil); }
+ 	}
+ 	return plState;
+ }
+@@ -2467,9 +2614,11 @@ MVKComputePipeline::MVKComputePipeline(MVKDevice* device,
+ 		setMetalObjectLabel(plDesc, ((MVKPipelineLayout*)pCreateInfo->layout)->getDebugName());
+ 
+ 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this);
++		auto timing = _pipelineCache ? _pipelineCache->beginPipelineCompileDiagnostics() : MVKPipelineCompileDiagnosticTiming{};
+ 		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);	// retained
++		if (_pipelineCache) { _pipelineCache->endPipelineCompileDiagnostics(timing); }
+ 		plc->destroy();
+-		if (_mtlPipelineState && _pipelineCache) { _pipelineCache->recordPipeline(plDesc); }
++		if (_pipelineCache) { _pipelineCache->recordPipeline(plDesc, timing, _mtlPipelineState != nil); }
+ 		[plDesc release];															// temp release
+ 
+ 		if ( !_mtlPipelineState ) { _hasValidMTLPipelineStates = false; }
+@@ -2890,10 +3039,13 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
+ // to leave compile capacity for the app; zero disables background work.
+ void MVKPipelineCache::startBackgroundWork(std::vector<MVKShaderLibrary*> shLibs) {
+ 	static const uint32_t workerCount = (uint32_t)mvkGetEnvVarNumber("MVK_CONFIG_PIPELINE_CACHE_BACKGROUND_WORKERS", 4);
+-	if ((shLibs.empty() && _pipelineRecipes.empty()) || workerCount == 0) { return; }
++	bool hasWork = !(shLibs.empty() && _pipelineRecipes.empty()) && workerCount != 0;
++	if (!hasWork && !_cacheDiagnostics) { return; }
+ 
+ 	// Recording may append to the live recipe list while the workers run.
+ 	auto pRecipes = std::make_shared<std::vector<std::string>>(_pipelineRecipes);
++	if (_cacheDiagnostics) { _cacheDiagnostics->setLoadedRecipes(pRecipes, hasWork); }
++	if (!hasWork) { return; }
+ 	auto pLibs = std::make_shared<std::vector<MVKShaderLibrary*>>(std::move(shLibs));
+ 	auto pNext = std::make_shared<std::atomic<size_t>>(0);
+ 	_backgroundWork = dispatch_group_create();
+@@ -2929,12 +3081,13 @@ enum : uint32_t {
+ 
+ struct MVKRecipeWriter {
+ 	std::string out;
++	bool missingFunctionRecipe = false;
+ 	void u32(uint32_t v) { out.append((const char*)&v, sizeof(v)); }
+ 	void blob(const void* p, uint32_t n) { u32(n); out.append((const char*)p, n); }
+ 	bool function(id<MTLFunction> mtlFunc) {
+ 		if ( !mtlFunc ) { u32(0); return true; }
+ 		NSData* fnRecipe = MVKShaderLibrary::getFunctionRecipe(mtlFunc);
+-		if ( !fnRecipe ) { return false; }
++		if ( !fnRecipe ) { missingFunctionRecipe = true; return false; }
+ 		blob(fnRecipe.bytes, (uint32_t)fnRecipe.length);
+ 		return true;
+ 	}
+@@ -3160,37 +3313,70 @@ bool isRecipeFaithful(const std::string& recipe, D* plDesc) {
+ }
+ 
+ template <class D>
+-void MVKPipelineCache::addPipelineRecipe(D* plDesc) {
++void MVKPipelineCache::addPipelineRecipe(D* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled) {
++	if (!compiled && !_cacheDiagnostics) { return; }
+ 	@autoreleasepool {
+ 		MVKRecipeWriter w;
+-		if ( !encodeRecipe(w, plDesc) ) { return; }
++		bool encoded = encodeRecipe(w, plDesc);
++		MVKPipelineCacheDiagnostics::Observation observation;
++		struct EmitOnReturn {
++			MVKPipelineCacheDiagnostics::Observation& observation;
++			~EmitOnReturn() { MVKPipelineCacheDiagnostics::logSlow(observation); }
++		} emit{observation};
++		auto report = [&](const char* outcome) {
++			if (_cacheDiagnostics) { observation = _cacheDiagnostics->foreground(w.out, encoded, outcome, timing); }
++		};
++		if (!compiled) { report("compile_failed"); return; }
++		if (!encoded) { report(w.missingFunctionRecipe ? "missing_function_recipe" : "encode_failed"); return; }
+ 		size_t recipeHash = std::hash<std::string>{}(w.out);
+ 		{
+ 			auto lock = lockCache();
+-			if (_pipelineRecipeHashes.count(recipeHash)) { return; }
++			if (_pipelineRecipeHashes.count(recipeHash)) { report("duplicate"); return; }
+ 		}
+-		if ( !isRecipeFaithful(w.out, plDesc) ) { return; }
++		if ( !isRecipeFaithful(w.out, plDesc) ) { report("roundtrip_mismatch"); return; }
+ 
+ 		auto lock = lockCache();
+-		if ( !_pipelineRecipeHashes.insert(recipeHash).second ) { return; }	// Another thread recorded it.
++		if ( !_pipelineRecipeHashes.insert(recipeHash).second ) { report("duplicate"); return; }	// Another thread recorded it.
+ 		// Grow the cached size rather than recounting the whole cache: a cereal
+ 		// entry type, then the string as a 64-bit length and its bytes.
+ 		if (_dataSize) { _dataSize += sizeof(uint32_t) + sizeof(uint64_t) + w.out.size(); }
++		// Report before moving the existing bytes; no second descriptor encoding.
++		report("accepted");
+ 		_pipelineRecipes.push_back(std::move(w.out));
+ 	}
+ }
+ 
+-void MVKPipelineCache::recordPipeline(MTLRenderPipelineDescriptor* plDesc) { addPipelineRecipe(plDesc); }
++MVKPipelineCompileDiagnosticTiming MVKPipelineCache::beginPipelineCompileDiagnostics() {
++	MVKPipelineCompileDiagnosticTiming timing;
++	if (_cacheDiagnostics) {
++		pthread_threadid_np(nullptr, &timing.threadID);
++		timing.startNs = mvkGetRuntimeNanoseconds();
++	}
++	return timing;
++}
+ 
+-void MVKPipelineCache::recordPipeline(MTLComputePipelineDescriptor* plDesc) { addPipelineRecipe(plDesc); }
++void MVKPipelineCache::endPipelineCompileDiagnostics(MVKPipelineCompileDiagnosticTiming& timing) {
++	if (timing.startNs) { timing.endNs = mvkGetRuntimeNanoseconds(); }
++}
++
++void MVKPipelineCache::recordPipeline(MTLRenderPipelineDescriptor* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled) {
++	addPipelineRecipe(plDesc, timing, compiled);
++}
++
++void MVKPipelineCache::recordPipeline(MTLComputePipelineDescriptor* plDesc, const MVKPipelineCompileDiagnosticTiming& timing, bool compiled) {
++	addPipelineRecipe(plDesc, timing, compiled);
++}
+ 
+ // Returns a new (retained) function built from a function recipe, compiling its library if needed.
+-id<MTLFunction> MVKPipelineCache::newReplayFunction(const char* pRecipe, uint32_t size) {
++id<MTLFunction> MVKPipelineCache::newReplayFunction(const char* pRecipe, uint32_t size, const char** diagnosticFailure) {
+ 	uint64_t contentKey;
+ 	if (size < sizeof(contentKey)) { return nil; }
+ 	memcpy(&contentKey, pRecipe, sizeof(contentKey));
+ 	auto libIter = _librariesByContentKey.find(contentKey);
+-	if (libIter == _librariesByContentKey.end()) { return nil; }
++	if (libIter == _librariesByContentKey.end()) {
++		if (diagnosticFailure) { *diagnosticFailure = "missing_library"; }
++		return nil;
++	}
+ 
+ 	// Specialization consumers read values by their shader type rather than the entry size,
+ 	// so accept only valid Vulkan sizes and give every value an 8-byte slot to read from.
+@@ -3202,13 +3388,17 @@ id<MTLFunction> MVKPipelineCache::newReplayFunction(const char* pRecipe, uint32_
+ 		uint32_t constantID = r.u32();
+ 		uint32_t valSize;
+ 		const char* val = r.blob(valSize);
+-		if ( !r.ok || !(valSize == 1 || valSize == 2 || valSize == 4 || valSize == 8) ) { return nil; }
++		if ( !r.ok || !(valSize == 1 || valSize == 2 || valSize == 4 || valSize == 8) ) {
++			if (diagnosticFailure) { *diagnosticFailure = "invalid_specialization"; }
++			return nil;
++		}
+ 		mapEntries.push_back({constantID, (uint32_t)specData.size(), valSize});
+ 		specData.append(val, valSize);
+ 		specData.append(kSlotSize - valSize, '\0');
+ 	}
+ 	VkSpecializationInfo specInfo = { (uint32_t)mapEntries.size(), mapEntries.data(), specData.size(), specData.data() };
+ 	MVKMTLFunction mvkFunc = libIter->second->getMTLFunction(mapEntries.empty() ? nullptr : &specInfo, nullptr, nullptr);
++	if (diagnosticFailure && !mvkFunc.getMTLFunction()) { *diagnosticFailure = "function_failed"; }
+ 	return [mvkFunc.getMTLFunction() retain];
+ }
+ 
+@@ -3226,15 +3416,21 @@ bool MVKPipelineCache::areAttachmentFormatsSupported(MTLRenderPipelineDescriptor
+ 
+ // Compile and discard the pipeline to warm Metal's cache.
+ void MVKPipelineCache::replayPipeline(const std::string& recipe) {
++	if (_cacheDiagnostics) { _cacheDiagnostics->replayStarted(recipe); }
+ 	@autoreleasepool {
++		__block const char* failure = "decode_failed";
+ 		id plDesc = newDescriptor(recipe, ^id<MTLFunction>(const char* fnRecipe, uint32_t size) {
+-			return newReplayFunction(fnRecipe, size);
++			return newReplayFunction(fnRecipe, size, _cacheDiagnostics ? &failure : nullptr);
+ 		});
+-		if ( !plDesc ) { return; }
++		if ( !plDesc ) {
++			if (_cacheDiagnostics) { _cacheDiagnostics->replayFinished(recipe, failure); }
++			return;
++		}
+ 
+ 		// Metal aborts on unsupported formats; the cache may come from another device.
+ 		if ([plDesc isKindOfClass: [MTLRenderPipelineDescriptor class]] && !areAttachmentFormatsSupported(plDesc)) {
+ 			[plDesc release];
++			if (_cacheDiagnostics) { _cacheDiagnostics->replayFinished(recipe, "unsupported_format"); }
+ 			return;
+ 		}
+ 
+@@ -3247,6 +3443,7 @@ void MVKPipelineCache::replayPipeline(const std::string& recipe) {
+ 																 reflection: nil
+ 																	  error: nil];
+ 		}
++		if (_cacheDiagnostics) { _cacheDiagnostics->replayFinished(recipe, plState ? nullptr : "metal_failed"); }
+ 		[plDesc release];
+ 		[plState release];
+ 	}
+@@ -3523,7 +3720,9 @@ MVKPipelineCache::MVKPipelineCache(MVKDevice* device, const VkPipelineCacheCreat
+ 	_isMergeInternallySynchronized(getEnabledPipelineCreationCacheControlFeatures().pipelineCreationCacheControl &&
+ 								   mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_PIPELINE_CACHE_CREATE_INTERNALLY_SYNCHRONIZED_MERGE_BIT_KHR)) {
+ 
++	if (getMVKConfig().performanceTracking) { _cacheDiagnostics = std::make_unique<MVKPipelineCacheDiagnostics>(this); }
+ 	readData(pCreateInfo);
++	if (_cacheDiagnostics) { _cacheDiagnostics->logSummary("loaded"); }
+ }
+ 
+ MVKPipelineCache::~MVKPipelineCache() {
+@@ -3532,6 +3731,7 @@ MVKPipelineCache::~MVKPipelineCache() {
+ 		dispatch_group_wait(_backgroundWork, DISPATCH_TIME_FOREVER);
+ 		dispatch_release(_backgroundWork);
+ 	}
++	if (_cacheDiagnostics) { _cacheDiagnostics->logSummary("final"); }
+ 	for (auto& pair : _shaderCache) { pair.second->destroy(); }
+ 	_shaderCache.clear();
+ }

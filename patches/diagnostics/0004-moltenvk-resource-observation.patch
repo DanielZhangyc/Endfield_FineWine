@@ -1,0 +1,130 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+index 6a27439..65fefd0 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -137,6 +137,11 @@ enum class MVKResourceUsageStages : uint8_t {
+ };
+ 
+ struct MVKUseResourceHelper {
++	MVKUseResourceHelper();
++	~MVKUseResourceHelper();
++	// This state belongs to one encoder and is never copied between encoders.
++	MVKUseResourceHelper(const MVKUseResourceHelper&) = delete;
++	MVKUseResourceHelper& operator=(const MVKUseResourceHelper&) = delete;
+ 	struct Entry {
+ 		MVKSmallVector<id<MTLResource>> read;
+ 		MVKSmallVector<id<MTLResource>> readWrite;
+@@ -160,11 +165,21 @@ struct MVKUseResourceHelper {
+ 	// libc++ preserves power-of-two bucket counts, avoiding division on lookups.
+ 	ResourceMap used{8};
+ 	uint32_t generation = 1;
++	bool resourceDiagnostics = false;
++	uint64_t diagnosticUses = 0;
++	uint64_t diagnosticInserts = 0;
++	uint64_t diagnosticReactivations = 0;
++	uint64_t diagnosticRehashes = 0;
++	uint64_t diagnosticResets = 0;
++	uint64_t diagnosticClears = 0;
++	size_t diagnosticPeak = 0;
+ 
+ 	/** Invalidate usage while retaining nodes for resources shared by successive passes. */
+ 	void reset() {
++		if (resourceDiagnostics) ++diagnosticResets;
+ 		// Bound retained nodes between passes; an individual pass may still need more.
+ 		if (++generation == 0 || used.size() > 4096) {
++			if (resourceDiagnostics) ++diagnosticClears;
+ 			used.clear();
+ 			generation = 1;
+ 		}
+@@ -172,8 +187,16 @@ struct MVKUseResourceHelper {
+ 
+ 	std::pair<ResourceMap::iterator, bool> use(id<MTLResource> resource, ResourceInfo info) {
+ 		info.generation = generation;
++		size_t previousBuckets = resourceDiagnostics ? used.bucket_count() : 0;
+ 		auto result = used.emplace(resource, info);
++		if (resourceDiagnostics) {
++			++diagnosticUses;
++			diagnosticInserts += result.second;
++			diagnosticRehashes += used.bucket_count() != previousBuckets;
++			diagnosticPeak = std::max(diagnosticPeak, used.size());
++		}
+ 		if (!result.second && result.first->second.generation != generation) {
++			if (resourceDiagnostics) ++diagnosticReactivations;
+ 			result.first->second = info;
+ 			result.second = true;
+ 		}
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 43657fb..d107e92 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -24,6 +24,12 @@
+ #include "MVKPipeline.h"
+ #include "MVKQueryPool.h"
+ #include "mvk_datatypes.hpp"
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <inttypes.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
+@@ -858,6 +864,57 @@ static bool isGraphicsStage(MVKShaderStage stage) {
+ 
+ #pragma mark - MVKUseResourceHelper
+ 
++namespace {
++struct ResourceDiagnosticTotals {
++	std::atomic<uint64_t> encoders{0}, uses{0}, inserts{0}, reactivations{0};
++	std::atomic<uint64_t> rehashes{0}, resets{0}, clears{0};
++	// Empty, 1..8, 9..16, ..., 2049..4096, >4096 unique resources per encoder.
++	std::atomic<uint64_t> peakHistogram[12] = {};
++};
++ResourceDiagnosticTotals resourceDiagnosticTotals;
++
++bool resourceDiagnosticsEnabled() {
++	static const bool enabled = [] {
++		const char* value = getenv("FINEWINE_RESOURCE_DIAGNOSTICS");
++		bool result = value && strcmp(value, "1") == 0;
++		if (result) fprintf(stderr, "[finewine-resources] v=1 phase=config pid=%d initial_buckets=8\n", getpid());
++		return result;
++	}();
++	return enabled;
++}
++}
++
++MVKUseResourceHelper::MVKUseResourceHelper() : resourceDiagnostics(resourceDiagnosticsEnabled()) {}
++
++MVKUseResourceHelper::~MVKUseResourceHelper() {
++	if (!resourceDiagnostics) return;
++	static_assert(std::atomic<uint64_t>::is_always_lock_free, "Resource diagnostics require lock-free counters");
++	auto& totals = resourceDiagnosticTotals;
++	totals.uses.fetch_add(diagnosticUses, std::memory_order_relaxed);
++	totals.inserts.fetch_add(diagnosticInserts, std::memory_order_relaxed);
++	totals.reactivations.fetch_add(diagnosticReactivations, std::memory_order_relaxed);
++	totals.rehashes.fetch_add(diagnosticRehashes, std::memory_order_relaxed);
++	totals.resets.fetch_add(diagnosticResets, std::memory_order_relaxed);
++	totals.clears.fetch_add(diagnosticClears, std::memory_order_relaxed);
++	unsigned bin = diagnosticPeak ? 1 : 0;
++	for (size_t bound = 8; bin && bin < 11 && diagnosticPeak > bound; bound *= 2) ++bin;
++	totals.peakHistogram[bin].fetch_add(1, std::memory_order_relaxed);
++	uint64_t count = totals.encoders.fetch_add(1, std::memory_order_relaxed) + 1;
++	// At most 64 progress records; no clock reads, timer, or per-resource atomics.
++	if (count % 1024 || count > 65536) return;
++	uint64_t peaks[12];
++	for (unsigned i = 0; i < 12; ++i) peaks[i] = totals.peakHistogram[i].load(std::memory_order_relaxed);
++	fprintf(stderr, "[finewine-resources] v=1 phase=counts pid=%d encoders=%" PRIu64
++		" uses=%" PRIu64 " inserts=%" PRIu64 " reactivations=%" PRIu64
++		" rehashes=%" PRIu64 " resets=%" PRIu64 " clears=%" PRIu64
++		" peak_bins=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
++		",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
++		getpid(), count, totals.uses.load(std::memory_order_relaxed), totals.inserts.load(std::memory_order_relaxed),
++		totals.reactivations.load(std::memory_order_relaxed), totals.rehashes.load(std::memory_order_relaxed),
++		totals.resets.load(std::memory_order_relaxed), totals.clears.load(std::memory_order_relaxed),
++		peaks[0], peaks[1], peaks[2], peaks[3], peaks[4], peaks[5], peaks[6], peaks[7], peaks[8], peaks[9], peaks[10], peaks[11]);
++}
++
+ static constexpr MTLResourceUsage MTLResourceUsageReadWrite = MTLResourceUsageRead | MTLResourceUsageWrite;
+ 
+ static bool isCompatible(MVKUseResourceHelper::ResourceInfo current, MVKUseResourceHelper::ResourceInfo add) {

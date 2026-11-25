@@ -1,0 +1,31 @@
+From: Gryph Launcher contributors
+Subject: [PATCH] winegstreamer: classify raw caps without parsing frame layout
+
+pad_added_cb classifies caps returned by gst_pad_query_caps(), which may
+contain raw format lists and dimension ranges. Parsing those capabilities
+with gst_video_info_from_caps() violates its fixed-caps precondition.
+
+Recognize raw audio and video by media type before the existing compressed
+format classification. This keeps format enumeration intact and leaves
+negotiated frame-layout parsing unchanged.
+
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -134,9 +134,16 @@
+ static bool caps_is_compressed(GstCaps *caps)
+ {
+     struct wg_format format;
++    const char *name;
+ 
+     if (!caps)
+         return false;
++
++    /* Raw caps may describe format ranges; classification needs no frame layout. */
++    name = gst_structure_get_name(gst_caps_get_structure(caps, 0));
++    if (!strcmp(name, "video/x-raw") || !strcmp(name, "audio/x-raw"))
++        return false;
++
+     wg_format_from_caps(&format, caps);
+ 
+     return format.major_type != WG_MAJOR_TYPE_UNKNOWN

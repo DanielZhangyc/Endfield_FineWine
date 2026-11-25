@@ -1,0 +1,286 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index ef8ca60..b071f41 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -1736,6 +1736,7 @@ void MVKPresentableSwapchainImage::beginPresentation(const MVKImagePresentInfo&
+ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& presentInfo,
+ 												   const MVKSwapchainSignaler& signaler,
+ 												   uint64_t actualPresentTime) {
++	const bool rawPresentedTimeZero = (actualPresentTime == 0);
+ 
+ 	// If the presentation time is not available, use the current nanosecond runtime clock,
+ 	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
+@@ -1748,7 +1749,7 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
+ 		// VkDevice, have been destroyed by the time of this callback, so do not reference them.
+ 		lock_guard<mutex> lock(_detachmentLock);
+ 		if (_device) { addPerformanceInterval(getPerformanceStats().queue.presentSwapchains, _presentationStartTime); }
+-		if (_swapchain) { _swapchain->endPresentation(presentInfo, _beginPresentTime, actualPresentTime); }
++		if (_swapchain) { _swapchain->endPresentation(presentInfo, _beginPresentTime, actualPresentTime, rawPresentedTimeZero); }
+ 	}
+ 
+ 	// Makes an image available for acquisition by the app.
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h
+index e7ac960..b555ac7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h
+@@ -22,10 +22,14 @@
+ #include "MVKImage.h"
+ #include "MVKSmallVector.h"
+ #include <mutex>
++#include <memory>
+ 
+ #import <Metal/Metal.h>
+ 
+ class MVKWatermark;
++class MVKPresentDiagnostics;
++
++enum class MVKPresentCompletionSource : uint32_t { Begin, Command, Presented, Grace, Count };
+ 
+ 
+ #pragma mark -
+@@ -122,9 +126,12 @@ protected:
+     void renderWatermark(id<MTLTexture> mtlTexture, id<MTLCommandBuffer> mtlCmdBuff);
+     void markFrameInterval();
+ 	void beginPresentation(const MVKImagePresentInfo& presentInfo);
+-	void endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime = 0);
++	void endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime = 0, bool rawPresentedTimeZero = true);
+ 	void notifyPresentComplete(const MVKImagePresentInfo& presentInfo);
+-	void markPresentIdCompleted(uint64_t presentId);
++	void markPresentIdCompleted(uint64_t presentId, MVKPresentCompletionSource source,
++							VkPresentModeKHR presentMode = VK_PRESENT_MODE_MAX_ENUM_KHR,
++							bool rawPresentedTimeZero = false);
++	VkResult waitForPresentImpl(const VkPresentWait2InfoKHR* pWaitInfo);
+ 	void forceUnpresentedImageCompletion();
+ 
+ 	MVKSurface* _surface = nullptr;
+@@ -145,5 +152,6 @@ protected:
+ 	uint32_t _presentHistoryCount = 0;
+ 	uint32_t _presentHistoryIndex = 0;
+ 	uint32_t _presentHistoryHeadIndex = 0;
++	std::unique_ptr<MVKPresentDiagnostics> _presentDiagnostics;
+ 	bool _isDeliberatelyScaled = false;
+ };
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+index 2336875..432fd61 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+@@ -27,6 +27,14 @@
+ #include "MVKWatermarkShaderSource.h"
+ #include "mvk_datatypes.hpp"
+ #include <libkern/OSByteOrder.h>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <inttypes.h>
++#include <unistd.h>
++#include <dispatch/dispatch.h>
+ 
+ #import "CAMetalLayer+MoltenVK.h"
+ #import "MVKBlockObserver.h"
+@@ -34,6 +42,108 @@
+ 
+ using namespace std;
+ 
++// Diagnostic counters are independent of all presentation state. Only the original
++// present-ID mutex decides whether an event advances the completion watermark.
++class MVKPresentDiagnostics {
++public:
++	static_assert(atomic<uint64_t>::is_always_lock_free, "Present diagnostics require lock-free 64-bit counters");
++	MVKPresentDiagnostics(const void* swapchain, VkPresentModeKHR mode)
++		: _swapchain(swapchain), _pid(getpid()), _mode(mode),
++		  _startNs(mvkGetRuntimeNanoseconds()), _lastReportNs(_startNs) {
++		_queue = dispatch_queue_create("org.finewine.present-diagnostics", DISPATCH_QUEUE_SERIAL);
++		_cancelled = dispatch_semaphore_create(0);
++		_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
++		dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
++							  NSEC_PER_SEC, 10 * NSEC_PER_MSEC);
++		dispatch_source_set_event_handler(_timer, ^{ report(false); });
++		dispatch_source_set_cancel_handler(_timer, ^{ dispatch_semaphore_signal(_cancelled); });
++		dispatch_resume(_timer);
++	}
++
++	~MVKPresentDiagnostics() {
++		// No callback accesses the swapchain. Drain this timer before releasing its
++		// counters; cancellation runs after any already executing event handler.
++		dispatch_source_cancel(_timer);
++		dispatch_semaphore_wait(_cancelled, DISPATCH_TIME_FOREVER);
++		report(true);
++		dispatch_release(_timer);
++		dispatch_release(_cancelled);
++		dispatch_release(_queue);
++	}
++
++	void beginWait(uint64_t timeout) {
++		add(WaitCalls);
++		if (timeout == 0) { add(WaitPolls); }
++		if (timeout > 1000000000ull) { add(WaitLongTimeouts); }
++	}
++
++	void endWait(VkResult result, uint64_t elapsedNs) {
++		add(WaitReturns);
++		add(WaitNs, elapsedNs);
++		add(result == VK_SUCCESS ? WaitSuccess : result == VK_TIMEOUT ? WaitTimeout : WaitOther);
++		uint64_t previous = _waitMaxNs.load(memory_order_relaxed);
++		while (previous < elapsedNs && !_waitMaxNs.compare_exchange_weak(
++				previous, elapsedNs, memory_order_relaxed)) {}
++	}
++
++	void completion(MVKPresentCompletionSource source, bool advanced, uint64_t watermark,
++					VkPresentModeKHR mode = VK_PRESENT_MODE_MAX_ENUM_KHR,
++					bool rawPresentedTimeZero = false) {
++		const uint32_t index = static_cast<uint32_t>(source);
++		_calls[index].fetch_add(1, memory_order_relaxed);
++		if (advanced) {
++			_advances[index].fetch_add(1, memory_order_relaxed);
++			_watermark.store(watermark, memory_order_relaxed);
++		}
++		if (mode != VK_PRESENT_MODE_MAX_ENUM_KHR) { _mode.store(mode, memory_order_relaxed); }
++		if (source == MVKPresentCompletionSource::Presented && rawPresentedTimeZero) { add(PresentedZero); }
++	}
++
++private:
++	enum Counter { WaitCalls, WaitReturns, WaitNs, WaitSuccess, WaitTimeout, WaitOther,
++				   WaitPolls, WaitLongTimeouts, PresentedZero, CounterCount };
++	static constexpr uint32_t SourceCount = static_cast<uint32_t>(MVKPresentCompletionSource::Count);
++	void add(Counter counter, uint64_t value = 1) { _counters[counter].fetch_add(value, memory_order_relaxed); }
++
++	void report(bool final) {
++		const uint64_t now = mvkGetRuntimeNanoseconds();
++		uint64_t counters[CounterCount], calls[SourceCount], advances[SourceCount];
++		for (uint32_t i = 0; i < CounterCount; ++i) { counters[i] = _counters[i].exchange(0, memory_order_relaxed); }
++		for (uint32_t i = 0; i < SourceCount; ++i) {
++			calls[i] = _calls[i].exchange(0, memory_order_relaxed);
++			advances[i] = _advances[i].exchange(0, memory_order_relaxed);
++		}
++		fprintf(stderr,
++			"[finewine-present-diag] v=1 pid=%d sc=%p start_ns=%" PRIu64 " now_ns=%" PRIu64
++			" interval_ns=%" PRIu64 " final=%u mode=%d watermark=%" PRIu64
++			" wait_calls=%" PRIu64 " wait_returns=%" PRIu64 " wait_ns=%" PRIu64 " wait_max_ns=%" PRIu64
++			" success=%" PRIu64 " timeout=%" PRIu64 " other=%" PRIu64 " poll_calls=%" PRIu64 " long_timeout_calls=%" PRIu64
++			" begin_calls=%" PRIu64 " begin_advance=%" PRIu64 " command_calls=%" PRIu64 " command_advance=%" PRIu64
++			" presented_calls=%" PRIu64 " presented_advance=%" PRIu64 " presented_zero=%" PRIu64
++			" grace_calls=%" PRIu64 " grace_advance=%" PRIu64 "\n",
++			_pid, _swapchain, _startNs, now, now - _lastReportNs, unsigned(final), int(_mode.load(memory_order_relaxed)),
++			_watermark.load(memory_order_relaxed), counters[WaitCalls], counters[WaitReturns], counters[WaitNs],
++			_waitMaxNs.exchange(0, memory_order_relaxed), counters[WaitSuccess], counters[WaitTimeout], counters[WaitOther],
++			counters[WaitPolls], counters[WaitLongTimeouts], calls[0], advances[0], calls[1], advances[1],
++			calls[2], advances[2], counters[PresentedZero], calls[3], advances[3]);
++		_lastReportNs = now;
++	}
++
++	const void* _swapchain;
++	const pid_t _pid;
++	atomic<int32_t> _mode;
++	const uint64_t _startNs;
++	uint64_t _lastReportNs;
++	array<atomic<uint64_t>, CounterCount> _counters{};
++	array<atomic<uint64_t>, SourceCount> _calls{};
++	array<atomic<uint64_t>, SourceCount> _advances{};
++	atomic<uint64_t> _waitMaxNs{0};
++	atomic<uint64_t> _watermark{0};
++	dispatch_queue_t _queue;
++	dispatch_source_t _timer;
++	dispatch_semaphore_t _cancelled;
++};
++
+ 
+ #pragma mark -
+ #pragma mark MVKSwapchain
+@@ -244,6 +354,15 @@ VkResult MVKSwapchain::getPastPresentationTiming(uint32_t *pCount, VkPastPresent
+ }
+ 
+ VkResult MVKSwapchain::waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo) {
++	if (!_presentDiagnostics) { return waitForPresentImpl(pWaitInfo); }
++	const uint64_t start = mvkGetRuntimeNanoseconds();
++	_presentDiagnostics->beginWait(pWaitInfo->timeout);
++	const VkResult result = waitForPresentImpl(pWaitInfo);
++	_presentDiagnostics->endWait(result, mvkGetRuntimeNanoseconds() - start);
++	return result;
++}
++
++VkResult MVKSwapchain::waitForPresentImpl(const VkPresentWait2InfoKHR* pWaitInfo) {
+ 
+ 	// Wait in bounded slices instead of a single potentially-overflowing wait: a timeout
+ 	// near UINT64_MAX overflows the absolute deadline and degenerates into a busy spin, and
+@@ -281,8 +400,12 @@ VkResult MVKSwapchain::waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo) {
+ 		// grace period is stalled. Treat it as presented so the app makes progress instead
+ 		// of waiting forever on a Metal callback that will never fire.
+ 		if (waitedNs >= kStalledPresentGraceNs) {
++			const bool advanced = pWaitInfo->presentId > _currentPresentId;
+ 			_currentPresentId = std::max(_currentPresentId, pWaitInfo->presentId);
+ 			_currentPresentIdCondVar.notify_all();
++			if (_presentDiagnostics) {
++				_presentDiagnostics->completion(MVKPresentCompletionSource::Grace, advanced, _currentPresentId);
++			}
+ 			completed = true;
+ 			break;
+ 		}
+@@ -307,19 +430,20 @@ void MVKSwapchain::beginPresentation(const MVKImagePresentInfo& presentInfo) {
+ 	// completion callback of an older presentation (a known regression - Metal occasionally
+ 	// drops the callback for the last one or two presentations around a swapchain change;
+ 	// forceUnpresentedImageCompletion() works around the same regression for drawable reuse).
+-	if (presentInfo.presentId != 0) {
+-		markPresentIdCompleted(presentInfo.presentId - 1);
+-	}
++	markPresentIdCompleted(presentInfo.presentId != 0 ? presentInfo.presentId - 1 : 0,
++						   MVKPresentCompletionSource::Begin, presentInfo.presentMode);
+ }
+ 
+-void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime) {
++void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime,
++								  uint64_t actualPresentTime, bool rawPresentedTimeZero) {
+ 	_unpresentedImageCount--;
+ 
+ 	// The drawable was actually presented, which is precisely the event VK_KHR_present_wait
+ 	// waits for. MoltenVK otherwise advances the completed-present ID only from the command
+ 	// buffer's completion callback, which can stall (see waitForPresent()); completing it
+ 	// here as well means either callback reliably releases a waiter.
+-	markPresentIdCompleted(presentInfo.presentId);
++	markPresentIdCompleted(presentInfo.presentId, MVKPresentCompletionSource::Presented,
++						   VK_PRESENT_MODE_MAX_ENUM_KHR, rawPresentedTimeZero);
+ 
+ 	std::lock_guard<std::mutex> lock(_presentHistoryLock);
+ 
+@@ -341,17 +465,25 @@ void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint6
+ 
+ // Advances the completed-present ID and wakes any vkWaitForPresentKHR() waiter.
+ // Present IDs are monotonic, so this only ever moves forward.
+-void MVKSwapchain::markPresentIdCompleted(uint64_t presentId) {
+-	if (presentId == 0) { return; }
++void MVKSwapchain::markPresentIdCompleted(uint64_t presentId, MVKPresentCompletionSource source,
++										VkPresentModeKHR presentMode, bool rawPresentedTimeZero) {
++	if (presentId == 0) {
++		if (_presentDiagnostics) { _presentDiagnostics->completion(source, false, 0, presentMode, rawPresentedTimeZero); }
++		return;
++	}
+ 	std::lock_guard<std::mutex> lock(_currentPresentIdMutex);
+-	if (presentId > _currentPresentId) {
++	const bool advanced = presentId > _currentPresentId;
++	if (advanced) {
+ 		_currentPresentId = presentId;
+ 		_currentPresentIdCondVar.notify_all();
+ 	}
++	if (_presentDiagnostics) {
++		_presentDiagnostics->completion(source, advanced, _currentPresentId, presentMode, rawPresentedTimeZero);
++	}
+ }
+ 
+ void MVKSwapchain::notifyPresentComplete(const MVKImagePresentInfo& presentInfo) {
+-	markPresentIdCompleted(presentInfo.presentId);
++	markPresentIdCompleted(presentInfo.presentId, MVKPresentCompletionSource::Command);
+ }
+ 
+ // Because of a regression in Metal, the most recent one or two presentations may not complete
+@@ -462,6 +594,10 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
+ 	: MVKVulkanAPIDeviceObject(device),
+ 	_surface((MVKSurface*)pCreateInfo->surface),
+ 	_imageExtent(pCreateInfo->imageExtent) {
++	const char* diagnosticSetting = getenv("FINEWINE_PRESENT_DIAGNOSTICS");
++	if (diagnosticSetting && strcmp(diagnosticSetting, "1") == 0) {
++		_presentDiagnostics = make_unique<MVKPresentDiagnostics>(this, pCreateInfo->presentMode);
++	}
+ 
+ 	// Check if oldSwapchain is properly set
+ 	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;

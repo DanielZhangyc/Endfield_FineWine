@@ -1,0 +1,42 @@
+From: Gryph Launcher contributors
+Subject: [PATCH] ntdll: Trace msync mutex owner snapshots on query.
+
+License: LGPL-2.1-or-later, as in dlls/ntdll/unix/msync.c.
+
+When trace+sync is enabled, log the shared object index, owner Windows TID,
+recursion count and object type during an existing mutex basic query. Read
+each field once with atomic loads; the fields are not a joint atomic snapshot
+and need not match the earlier basic-query output. Do not retry or wait for
+ownership to stabilize. Leave the API result, synchronization and server
+protocol unchanged.
+
+The read-only display-lock probe queries only the existing named mutex. Its
+thread inventory can correlate the decimal owner TID with a Windows PID,
+subject to ownership changes and thread exit between the two snapshots.
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -772,10 +772,22 @@
+ NTSTATUS msync_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+ {
+     struct mutex *mutex = get_shm( obj );
+ 
+     info->CurrentCount = 1 - mutex->count;
+     info->OwnedByCaller = (mutex->tid == GetCurrentThreadId());
+     info->AbandonedState = (mutex->tid == ~0);
+ 
++    if (TRACE_ON(sync))
++    {
++        int owner_tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST );
++        int count = __atomic_load_n( &mutex->count, __ATOMIC_SEQ_CST );
++        unsigned short type = __atomic_load_n( &mutex->msync_type, __ATOMIC_SEQ_CST );
++
++        /* Each field is a snapshot; ownership may change between loads. */
++        TRACE( "snapshot obj=%d owner_tid=%u owner_tid_hex=%08x count=%d type=%u "
++               "fields_atomic_together=no basic_query_same_snapshot=no\n",
++               obj, (unsigned int)owner_tid, (unsigned int)owner_tid, count, (unsigned int)type );
++    }
++
+     return STATUS_SUCCESS;
+ }

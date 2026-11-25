@@ -1,0 +1,16 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -164,3 +164,3 @@
+ 	// libc++ preserves power-of-two bucket counts, avoiding division on lookups.
+-	ResourceMap used{8};
++	ResourceMap used{2048};
+ 	uint32_t generation = 1;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -881,3 +881,3 @@
+ 		bool result = value && strcmp(value, "1") == 0;
+-		if (result) fprintf(stderr, "[finewine-resources] v=1 phase=config pid=%d initial_buckets=8\n", getpid());
++		if (result) fprintf(stderr, "[finewine-resources] v=1 phase=config pid=%d initial_buckets=2048\n", getpid());
+ 		return result;

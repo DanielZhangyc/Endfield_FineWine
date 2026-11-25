@@ -1,0 +1,110 @@
+From: Gryph Launcher contributors
+Subject: [PATCH] winemac: Limit query deferral to display-mode waits.
+
+Marking all resize-start and min/max requests non-preempting prevents the
+display_lock self-deadlock but also delays ordinary window operations.
+A real SW_MAXIMIZE followed by native live resize waits for the 300 ms
+query timeout in setMacDrvState, whose caller is in OnMainThread.
+
+Instead, use the existing semaphore wait without a query queue only in
+macdrv_set_display_mode, where win32u holds display_lock. Normal window
+operations retain their original query handling. This also prevents
+application callbacks from reentering display queries during that wait,
+without changing lock ownership or dropping queued events.
+
+The semaphore path must be used rather than skipping handlers while
+waiting on the event queue: a queued query could keep the latter readable.
+---
+diff --git a/dlls/winemac.drv/cocoa_event.h b/dlls/winemac.drv/cocoa_event.h
+--- a/dlls/winemac.drv/cocoa_event.h
++++ b/dlls/winemac.drv/cocoa_event.h
+@@ -63,6 +63,7 @@
+ @end
+ 
+ void OnMainThread(dispatch_block_t block);
++void OnMainThreadNoQueries(dispatch_block_t block);
+ 
+ macdrv_event* macdrv_create_event(int type, WineWindow* window);
+ macdrv_event* macdrv_retain_event(macdrv_event *event);
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -489,12 +489,12 @@
+-void OnMainThread(dispatch_block_t block)
++static void on_main_thread(dispatch_block_t block, BOOL process_queries)
+ {
+ @autoreleasepool
+ {
+     NSMutableDictionary* threadDict = [[NSThread currentThread] threadDictionary];
+-    WineEventQueue* queue = threadDict[WineEventQueueThreadDictionaryKey];
++    WineEventQueue* queue = process_queries ? threadDict[WineEventQueueThreadDictionaryKey] : nil;
+     dispatch_semaphore_t semaphore = NULL;
+     __block BOOL finished;
+ 
+     if (!queue)
+     {
+         semaphore = dispatch_semaphore_create(0);
+@@ -542,6 +542,19 @@
+ }
+ }
+ 
++void OnMainThread(dispatch_block_t block)
++{
++    on_main_thread(block, TRUE);
++}
++
++void OnMainThreadNoQueries(dispatch_block_t block)
++{
++    if ([NSThread isMainThread])
++        block();
++    else
++        on_main_thread(block, FALSE);
++}
++
+ 
+ /***********************************************************************
+  *              macdrv_create_event_queue
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2731,7 +2731,9 @@
+ {
+     __block int ret;
+ 
+-    OnMainThread(^{
++    /* win32u holds display_lock here. Query handlers may acquire it again,
++     * including through application window procedures. */
++    OnMainThreadNoQueries(^{
+         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
+     });
+ 
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1291,7 +1291,7 @@
+         query->type = QUERY_RESIZE_START;
+         query->window = (macdrv_window)[self retain];
+ 
+-        [self.queue query:query timeout:0.3 flags:WineQueryNoPreemptWait];
++        [self.queue query:query timeout:0.3];
+         macdrv_release_query(query);
+     }
+ 
+@@ -3015,7 +3015,7 @@
+         query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+         query->window = (macdrv_window)[self retain];
+-        [self.queue query:query timeout:0.5 flags:WineQueryNoPreemptWait];
++        [self.queue query:query timeout:0.5];
+         macdrv_release_query(query);
+ 
+         size = [self contentMaxSize];
+@@ -3323,7 +3323,7 @@
+         query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+         query->window = (macdrv_window)[self retain];
+-        [self.queue query:query timeout:0.5 flags:WineQueryNoPreemptWait];
++        [self.queue query:query timeout:0.5];
+         macdrv_release_query(query);
+ 
+         currentContentRect = [self contentRectForFrameRect:[self frame]];

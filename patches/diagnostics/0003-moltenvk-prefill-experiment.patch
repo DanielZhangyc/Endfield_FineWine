@@ -1,0 +1,172 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 2b57cee..73c2a2d 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -167,9 +167,13 @@ VkResult MVKCommandBuffer::begin(const VkCommandBufferBeginInfo* pBeginInfo) {
+ 		}
+ 	}
+ 
++	if (_isSecondary) _device->trackPrefillEvent(MVKPrefillEvent::Secondary);
++	if (_supportsConcurrentExecution) _device->trackPrefillEvent(MVKPrefillEvent::Simultaneous);
++	_device->trackPrefillEvent(MVKPrefillEvent::Begin);
+     if(_device->shouldPrefillMTLCommandBuffers() && !(_isSecondary || _supportsConcurrentExecution)) {
+ 		@autoreleasepool {
+ 			_prefilledMTLCmdBuffer = [_commandPool->getMTLCommandBuffer(kMVKCommandUseBeginCommandBuffer, 0) retain];    // retained
++			if (_prefilledMTLCmdBuffer) _device->trackPrefillEvent(MVKPrefillEvent::Created);
+ 			auto prefillStyle = getMVKConfig().prefillMetalCommandBuffers;
+ 			if (prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING ||
+ 				prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING_NO_AUTORELEASE ) {
+@@ -208,6 +212,7 @@ void MVKCommandBuffer::releaseRecordedCommands() {
+ void MVKCommandBuffer::flushImmediateCmdEncoder() {
+     if(_immediateCmdEncoder) {
+         _immediateCmdEncoder->endEncoding();
++		_device->trackPrefillEvent(MVKPrefillEvent::Encoded);
+         delete _immediateCmdEncoder;
+         _immediateCmdEncoder = nullptr;
+         
+@@ -263,11 +268,13 @@ VkResult MVKCommandBuffer::end() {
+ }
+ 
+ void MVKCommandBuffer::checkDeferredEncoding() {
+-	if (getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_DEFERRED_ENCODING) {
++	if (_prefilledMTLCmdBuffer &&
++		getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_DEFERRED_ENCODING) {
+ 		@autoreleasepool {
+ 			MVKCommandEncodingContext encodingContext;
+ 			MVKCommandEncoder encoder(this);
+ 			encoder.encode(_prefilledMTLCmdBuffer, &encodingContext);
++			_device->trackPrefillEvent(MVKPrefillEvent::Encoded);
+ 			if (isUsingMetalArgumentBuffers()) {
+ 				encodingContext.syncFences(getDevice(), _prefilledMTLCmdBuffer);
+ 			}
+@@ -306,6 +313,7 @@ void MVKCommandBuffer::submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit,
+ 	if ( !canExecute() ) { return; }
+ 
+ 	if (_prefilledMTLCmdBuffer) {
++		_device->trackPrefillEvent(MVKPrefillEvent::Submitted);
+ 		cmdBuffSubmit->setActiveMTLCommandBuffer(_prefilledMTLCmdBuffer);
+ 		clearPrefilledMTLCommandBuffer();
+ 	} else {
+@@ -361,6 +369,7 @@ void MVKCommandBuffer::clearPrefilledMTLCommandBuffer() {
+ 	// a prefilled Metal command buffer that the app did not intend to submit, potentially
+ 	// causing unexpected side effects. But unfortunately there is nothing else we can do.
+ 	if (_prefilledMTLCmdBuffer && _prefilledMTLCmdBuffer.status == MTLCommandBufferStatusNotEnqueued) {
++		_device->trackPrefillEvent(MVKPrefillEvent::ResetUnsubmitted);
+ 		[_prefilledMTLCmdBuffer commit];
+ 	}
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 7f67a00..9a564d0 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -30,6 +30,7 @@
+ #include <shared_mutex>
+ #include <string>
+ #include <mutex>
++#include <atomic>
+ #include <os/lock.h>
+ 
+ #import <Metal/Metal.h>
+@@ -68,6 +69,10 @@ class MVKResourcesCommandEncoderState;
+ class MVKFramebuffer;
+ class MVKRenderPass;
+ class MVKCommandPool;
++
++enum class MVKPrefillEvent : uint32_t {
++	Begin, Secondary, Simultaneous, Created, Encoded, Submitted, ResetUnsubmitted, Count
++};
+ class MVKCommandEncoder;
+ class MVKCommandResourceFactory;
+ class MVKPrivateDataSlot;
+@@ -1025,6 +1030,8 @@ public:
+ 	 */
+ 	bool usesBarrierFences() { return false; }
+ 
++	void trackPrefillEvent(MVKPrefillEvent event);
++
+ #pragma mark Construction
+ 
+ 	/** Constructs an instance on the specified physical device. */
+@@ -1068,6 +1075,7 @@ protected:
+ 	void initPhysicalDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo* pCreateInfo);
+ 	void initQueues(const VkDeviceCreateInfo* pCreateInfo);
+ 	void initConfiguration();
++	void logPrefillSummary(bool final);
+ 	void reservePrivateData(const VkDeviceCreateInfo* pCreateInfo);
+ 	void enableFeatures(const VkDeviceCreateInfo* pCreateInfo);
+ 	template<typename S> void enableFeatures(S* pEnabled, const S* pRequested, const S* pAvailable, uint32_t count);
+@@ -1112,6 +1120,8 @@ protected:
+ 	MVKLiveResourceSet _liveResources;
+ 	std::mutex _rezLock;
+ 	std::mutex _sem4Lock;
++	bool _prefillDiagnosticsEnabled = false;
++	std::atomic<uint64_t> _prefillCounts[static_cast<uint32_t>(MVKPrefillEvent::Count)] = {};
+     std::mutex _perfLock;
+ 	std::mutex _vizLock;
+ 	std::string _capturePipeFileName;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 5a8f356..130c3e7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -38,6 +38,11 @@
+ 
+ #include <sys/stat.h>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <inttypes.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
+@@ -5228,6 +5233,41 @@ void MVKDevice::initConfiguration() {
+ 	bool needsLiveTrackingForCopy = _physicalDevice->_isUsingMetalArgumentBuffers && _physicalDevice->_metalFeatures.needsArgumentBufferEncoders;
+ 	bool needsLiveTrackingForEncode = !usesBarrierFences() && (getMVKConfig().liveCheckAllResources || _enabledDescriptorIndexingFeatures.descriptorBindingPartiallyBound);
+ 	_liveResources.enabled = needsLiveTrackingForCopy || needsLiveTrackingForEncode;
++	const char* prefillDiagnostics = getenv("FINEWINE_PREFILL_DIAGNOSTICS");
++	_prefillDiagnosticsEnabled = prefillDiagnostics && strcmp(prefillDiagnostics, "1") == 0;
++	if (_prefillDiagnosticsEnabled) {
++		const auto& features = _enabledDescriptorIndexingFeatures;
++		fprintf(stderr, "[finewine-prefill] v=1 phase=device pid=%d device=%p style=%u eligible=%u"
++				" uniform_buffer_uab=%u sampled_image_uab=%u storage_image_uab=%u storage_buffer_uab=%u"
++				" uniform_texel_uab=%u storage_texel_uab=%u inline_uniform_uab=%u partially_bound=%u\n",
++				getpid(), this, static_cast<unsigned>(getMVKConfig().prefillMetalCommandBuffers),
++				shouldPrefillMTLCommandBuffers(), features.descriptorBindingUniformBufferUpdateAfterBind,
++				features.descriptorBindingSampledImageUpdateAfterBind, features.descriptorBindingStorageImageUpdateAfterBind,
++				features.descriptorBindingStorageBufferUpdateAfterBind, features.descriptorBindingUniformTexelBufferUpdateAfterBind,
++				features.descriptorBindingStorageTexelBufferUpdateAfterBind,
++				_enabledInlineUniformBlockFeatures.descriptorBindingInlineUniformBlockUpdateAfterBind,
++				features.descriptorBindingPartiallyBound);
++	}
++}
++
++void MVKDevice::trackPrefillEvent(MVKPrefillEvent event) {
++	if (!_prefillDiagnosticsEnabled) return;
++	static_assert(std::atomic<uint64_t>::is_always_lock_free, "Prefill diagnostics require lock-free counters");
++	uint64_t count = _prefillCounts[static_cast<uint32_t>(event)].fetch_add(1, std::memory_order_relaxed) + 1;
++	// At most sixteen progress lines per device, plus initial and final summaries.
++	if (event == MVKPrefillEvent::Begin && count % 4096 == 0 && count <= 65536) logPrefillSummary(false);
++}
++
++void MVKDevice::logPrefillSummary(bool final) {
++	if (!_prefillDiagnosticsEnabled) return;
++	uint64_t counts[static_cast<uint32_t>(MVKPrefillEvent::Count)];
++	for (uint32_t index = 0; index < static_cast<uint32_t>(MVKPrefillEvent::Count); ++index) {
++		counts[index] = _prefillCounts[index].load(std::memory_order_relaxed);
++	}
++	fprintf(stderr, "[finewine-prefill] v=1 phase=counts pid=%d device=%p final=%u"
++			" begin=%" PRIu64 " secondary=%" PRIu64 " simultaneous=%" PRIu64
++			" created=%" PRIu64 " encoded=%" PRIu64 " submitted=%" PRIu64 " reset_unsubmitted=%" PRIu64 "\n",
++			getpid(), this, final, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+ }
+ 
+ void MVKDevice::initPhysicalDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo* pCreateInfo) {
+@@ -5536,6 +5576,7 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
+ }
+ 
+ MVKDevice::~MVKDevice() {
++	logPrefillSummary(true);
+ 	if (_isPerformanceTracking) {
+ 		auto perfLogStyle = getMVKConfig().activityPerformanceLoggingStyle;
+ 		if (perfLogStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_DEVICE_LIFETIME) {
