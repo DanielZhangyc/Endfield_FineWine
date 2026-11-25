@@ -11,3 +11,8 @@ dist/
 patcher-app/.build/
 patcher-app/build/
 patcher-app/.swiftpm/
+
+# Python cache & staged automation workspace
+**/__pycache__/
+*.pyc
+_finewine_automation/

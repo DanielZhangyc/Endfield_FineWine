@@ -1,0 +1,1835 @@
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+index b2f87ce..313d31a 100644
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -17,6 +17,7 @@ UNIX_LIBS    = \
+ SOURCES = \
+ 	clipboard.c \
+ 	cocoa_app.m \
++	cocoa_automation.m \
+ 	cocoa_clipboard.m \
+ 	cocoa_cursorclipping.m \
+ 	cocoa_display.m \
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index f9acd28..b05f841 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -138,6 +138,7 @@ - (NSPoint) flippedMouseLocation:(NSPoint)point;
+     - (WineWindow*) frontWineWindow;
+     - (void) adjustWindowLevels;
+     - (void) updateFullscreenWindows;
++    - (BOOL) stopClippingCursor;
+ 
+     - (BOOL) handleEvent:(NSEvent*)anEvent;
+     - (void) didSendEvent:(NSEvent*)anEvent;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index b81464c..83335e3 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -19,6 +19,7 @@
+  */
+ 
+ #import "cocoa_app.h"
++#import "cocoa_automation.h"
+ #import "cocoa_cursorclipping.h"
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
+@@ -1470,10 +1471,15 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+ 
+         if ([targetWindow isKindOfClass:[WineWindow class]])
+         {
+-            CGPoint point = CGEventGetLocation([anEvent CGEvent]);
++            CGPoint point;
+             macdrv_event* event;
+             BOOL absolute;
+ 
++            if (macdrv_automation_should_block_physical_window(targetWindow))
++                return;
++
++            point = CGEventGetLocation([anEvent CGEvent]);
++
+             // If we recently warped the cursor (other than in our cursor-clipping
+             // event tap), discard mouse move events until we see an event which is
+             // later than that time.
+@@ -1594,6 +1600,12 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+         WineWindow* windowBroughtForward = nil;
+         BOOL process = FALSE;
+ 
++        WineWindow* targetWindow = mouseCaptureWindow ? mouseCaptureWindow : window;
++
++        if ([targetWindow isKindOfClass:[WineWindow class]] &&
++            macdrv_automation_should_block_physical_window(targetWindow))
++            return;
++
+         if ([window isKindOfClass:[WineWindow class]] &&
+             type == NSEventTypeLeftMouseDown &&
+             ![theEvent wine_commandKeyDown])
+@@ -1747,10 +1759,16 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+ 
+         if ([window isKindOfClass:[WineWindow class]])
+         {
+-            CGEventRef cgevent = [theEvent CGEvent];
+-            CGPoint pt = CGEventGetLocation(cgevent);
++            CGEventRef cgevent;
++            CGPoint pt;
+             BOOL process;
+ 
++            if (macdrv_automation_should_block_physical_window(window))
++                return;
++
++            cgevent = [theEvent CGEvent];
++            pt = CGEventGetLocation(cgevent);
++
+             if (self.clippingCursor)
+                 [clipCursorHandler clipCursorLocation:&pt];
+ 
+@@ -1925,7 +1943,10 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+             // send the event directly to the window.
+             if (anEvent.keyCode == kVK_Help)
+             {
+-                [anEvent.window sendEvent:anEvent];
++                WineWindow* window = (WineWindow*)[anEvent window];
++                if (![window isKindOfClass:[WineWindow class]] ||
++                    !macdrv_automation_should_block_physical_window(window))
++                    [anEvent.window sendEvent:anEvent];
+                 ret = TRUE;
+             }
+         }
+@@ -1936,7 +1957,9 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+             {
+                 WineWindow* window = (WineWindow*)[anEvent window];
+                 [self noteKey:keyCode pressed:FALSE];
+-                if ([window isKindOfClass:[WineWindow class]])
++                if ([window isKindOfClass:[WineWindow class]] &&
++                    (!macdrv_automation_should_block_physical_window(window) ||
++                     ([anEvent modifierFlags] & NSEventModifierFlagCommand)))
+                     [window postKeyEvent:anEvent];
+             }
+         }
+@@ -2464,6 +2487,7 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+         // movement deltas are invalidated.  Make sure the next mouse move event
+         // starts over from an absolute baseline.
+         forceNextMouseMoveAbsolute = TRUE;
++        macdrv_automation_sync_all_windows();
+     }
+ 
+     - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+@@ -2476,6 +2500,7 @@ - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+         // Accumulated mouse movement deltas are invalidated.  Make sure the next
+         // mouse move event starts over from an absolute baseline.
+         forceNextMouseMoveAbsolute = TRUE;
++        macdrv_automation_sync_all_windows();
+     }
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification
+@@ -2483,6 +2508,10 @@ - (void)applicationDidResignActive:(NSNotification *)notification
+         macdrv_event* event;
+         WineEventQueue* queue;
+ 
++        macdrv_automation_sync_all_windows();
++        if (macdrv_automation_is_virtual_focus_active())
++            return;
++
+         [self invalidateGotFocusEvents];
+ 
+         if (!temporarilyIgnoreResignEventsForDialog)
+diff --git a/dlls/winemac.drv/cocoa_automation.h b/dlls/winemac.drv/cocoa_automation.h
+new file mode 100644
+index 0000000..c3288f8
+--- /dev/null
++++ b/dlls/winemac.drv/cocoa_automation.h
+@@ -0,0 +1,29 @@
++/*
++ * MACDRV Cocoa automation IPC bridge declarations
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#import <AppKit/AppKit.h>
++#include "macdrv_cocoa.h"
++
++@class WineWindow;
++
++void macdrv_automation_ensure_started(void);
++void macdrv_automation_register_window(WineWindow *window);
++void macdrv_automation_unregister_window(WineWindow *window);
++void macdrv_automation_sync_window(WineWindow *window);
++void macdrv_automation_sync_all_windows(void);
++bool macdrv_automation_should_block_physical_window(WineWindow *window);
+diff --git a/dlls/winemac.drv/cocoa_automation.m b/dlls/winemac.drv/cocoa_automation.m
+new file mode 100644
+index 0000000..1136d45
+--- /dev/null
++++ b/dlls/winemac.drv/cocoa_automation.m
+@@ -0,0 +1,1228 @@
++/*
++ * MACDRV Cocoa automation IPC bridge
++ *
++ * Opt-in per-PID Unix domain socket IPC and virtualization hooks for
++ * background occluded window capture and synthetic input injection.
++ * Completely dormant unless FINEWINE_AUTOMATION_DIR is set and valid.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#import "cocoa_automation.h"
++#import "cocoa_app.h"
++#import "cocoa_event.h"
++#import "cocoa_window.h"
++
++#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
++
++#define AUTOMATION_MAX_LINE (64 * 1024)
++#define AUTOMATION_VK_LEFT_SHIFT   0xA0
++#define AUTOMATION_VK_LEFT_CONTROL 0xA2
++#define AUTOMATION_VK_LEFT_MENU    0xA4
++#define AUTOMATION_VK_SHIFT        0x10
++#define AUTOMATION_VK_CONTROL      0x11
++#define AUTOMATION_VK_MENU         0x12
++
++struct auto_win_entry
++{
++    uint64_t wid;
++    WineWindow *window;     /* unretained; cleared under lock in unregister_window before release */
++    WineEventQueue *queue;  /* retained while entry exists */
++    uint32_t cg_wid;
++    char title[512];
++    double frame_x, frame_y, frame_w, frame_h;
++    double client_x, client_y, client_w, client_h;
++    double wine_origin_x, wine_origin_y;
++    double backing_scale;
++    bool retina_on;
++    bool visible;
++    bool focused;
++};
++
++static struct
++{
++    atomic_bool enabled;
++    atomic_bool shutting_down;
++    atomic_bool virtual_focus;
++    atomic_bool virtual_cursor;
++    atomic_bool block_physical_input;
++
++    pthread_mutex_t lock;
++    bool started;
++    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++    char process_name[256];
++    int64_t uptime_to_tick_ms;
++
++    int listen_fd;
++    int client_fd;
++    int wake_fds[2];
++
++    uint64_t next_wid;
++    struct auto_win_entry *windows;
++    size_t window_count;
++    size_t window_cap;
++
++    uint64_t attached_wid;
++    WineWindow *attached_window; /* unretained; matches entry->window while registered */
++    uint64_t last_input_wid;
++    uint32_t pressed_mouse_mask;
++    uint64_t pressed_vkeys[4];
++    double last_virtual_x;
++    double last_virtual_y;
++} g_auto = {
++    .lock = PTHREAD_MUTEX_INITIALIZER,
++    .listen_fd = -1,
++    .client_fd = -1,
++    .wake_fds = { -1, -1 },
++    .next_wid = 1,
++};
++
++static unsigned long automation_now_tick_ms(void)
++{
++    uint64_t uptime_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
++    return (unsigned long)((int64_t)uptime_ms + g_auto.uptime_to_tick_ms);
++}
++
++static unsigned int automation_normalize_vk(unsigned int vk)
++{
++    switch (vk)
++    {
++        case AUTOMATION_VK_SHIFT:   return AUTOMATION_VK_LEFT_SHIFT;
++        case AUTOMATION_VK_CONTROL: return AUTOMATION_VK_LEFT_CONTROL;
++        case AUTOMATION_VK_MENU:    return AUTOMATION_VK_LEFT_MENU;
++        default:                    return vk;
++    }
++}
++
++static bool automation_exe_allowed(const char *allowlist, const char *exe_name)
++{
++    if (!allowlist || !allowlist[0])
++        return true;
++    if (!exe_name || !exe_name[0])
++        return false;
++
++    const char *p = allowlist;
++    while (*p)
++    {
++        const char *comma = strchr(p, ',');
++        const char *end = comma ? comma : p + strlen(p);
++
++        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
++            p++;
++        while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
++            end--;
++
++        size_t len = (size_t)(end - p);
++        if (len > 0 && strlen(exe_name) == len && strncasecmp(p, exe_name, len) == 0)
++            return true;
++
++        if (!comma)
++            break;
++        p = comma + 1;
++    }
++
++    return false;
++}
++
++static int automation_find_index_by_window_locked(WineWindow *window)
++{
++    for (size_t i = 0; i < g_auto.window_count; i++)
++    {
++        if (g_auto.windows[i].window == window)
++            return (int)i;
++    }
++    return -1;
++}
++
++static int automation_find_index_by_wid_locked(uint64_t wid)
++{
++    if (!wid)
++        return -1;
++    for (size_t i = 0; i < g_auto.window_count; i++)
++    {
++        if (g_auto.windows[i].wid == wid)
++            return (int)i;
++    }
++    return -1;
++}
++
++static void automation_set_vkey_pressed_locked(unsigned int vk, bool pressed)
++{
++    if (vk >= 256)
++        return;
++    size_t word = vk >> 6;
++    uint64_t bit = 1ULL << (vk & 63);
++    if (pressed)
++        g_auto.pressed_vkeys[word] |= bit;
++    else
++        g_auto.pressed_vkeys[word] &= ~bit;
++}
++
++static void automation_release_all_and_detach(void)
++{
++    WineWindow *win = nil;
++    WineEventQueue *q = nil;
++    uint32_t mouse_mask = 0;
++    uint64_t vkeys[4] = {0};
++    int last_x = 0, last_y = 0;
++
++    atomic_store(&g_auto.virtual_focus, false);
++    atomic_store(&g_auto.virtual_cursor, false);
++    atomic_store(&g_auto.block_physical_input, false);
++
++    pthread_mutex_lock(&g_auto.lock);
++    uint64_t target_wid = g_auto.attached_wid ? g_auto.attached_wid : g_auto.last_input_wid;
++    int idx = automation_find_index_by_wid_locked(target_wid);
++    if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++    {
++        win = [g_auto.windows[idx].window retain];
++        q = [g_auto.windows[idx].queue retain];
++    }
++    mouse_mask = g_auto.pressed_mouse_mask;
++    memcpy(vkeys, g_auto.pressed_vkeys, sizeof(vkeys));
++    last_x = (int)lround(g_auto.last_virtual_x);
++    last_y = (int)lround(g_auto.last_virtual_y);
++
++    g_auto.attached_wid = 0;
++    g_auto.attached_window = NULL;
++    g_auto.last_input_wid = 0;
++    g_auto.pressed_mouse_mask = 0;
++    memset(g_auto.pressed_vkeys, 0, sizeof(g_auto.pressed_vkeys));
++    pthread_mutex_unlock(&g_auto.lock);
++
++    if (win && q)
++    {
++        unsigned long now_ms = automation_now_tick_ms();
++        for (int b = 0; b < 32; b++)
++        {
++            if (mouse_mask & (1u << b))
++            {
++                macdrv_event *ev = macdrv_create_event(MOUSE_BUTTON, win);
++                ev->mouse_button.button = b;
++                ev->mouse_button.pressed = false;
++                ev->mouse_button.x = last_x;
++                ev->mouse_button.y = last_y;
++                ev->mouse_button.time_ms = now_ms;
++                [q postEvent:ev];
++                macdrv_release_event(ev);
++            }
++        }
++        for (unsigned int vk = 0; vk < 256; vk++)
++        {
++            if (vkeys[vk >> 6] & (1ULL << (vk & 63)))
++            {
++                macdrv_event *ev = macdrv_create_event(AUTOMATION_KEY, win);
++                ev->automation_key.vkey = vk;
++                ev->automation_key.pressed = false;
++                ev->automation_key.time_ms = now_ms;
++                [q postEvent:ev];
++                macdrv_release_event(ev);
++            }
++        }
++    }
++
++    [q release];
++    [win release];
++}
++
++static void automation_shutdown(void)
++{
++    bool expected = false;
++    if (!atomic_compare_exchange_strong(&g_auto.shutting_down, &expected, true))
++        return;
++
++    if (!atomic_load(&g_auto.enabled))
++        return;
++
++    automation_release_all_and_detach();
++
++    pthread_mutex_lock(&g_auto.lock);
++    int wake_w = g_auto.wake_fds[1];
++    int lfd = g_auto.listen_fd;
++    char path[sizeof(g_auto.sock_path)];
++    strlcpy(path, g_auto.sock_path, sizeof(path));
++    g_auto.listen_fd = -1;
++    pthread_mutex_unlock(&g_auto.lock);
++
++    if (wake_w >= 0)
++    {
++        char b = 1;
++        ssize_t ignored = write(wake_w, &b, 1);
++        (void)ignored;
++    }
++    if (lfd >= 0)
++        close(lfd);
++    if (path[0])
++        unlink(path);
++}
++
++static bool write_all_fd(int fd, const char *buf, size_t len)
++{
++    size_t off = 0;
++    while (off < len)
++    {
++        ssize_t n = write(fd, buf + off, len - off);
++        if (n < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        off += (size_t)n;
++    }
++    return true;
++}
++
++static void send_json_response(int fd, NSDictionary *dict)
++{
++    NSError *err = nil;
++    NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:&err];
++    if (!json)
++    {
++        static const char fallback[] = "{\"ok\":false,\"error\":\"json_encode_failed\"}\n";
++        write_all_fd(fd, fallback, sizeof(fallback) - 1);
++        return;
++    }
++    NSMutableData *line = [NSMutableData dataWithCapacity:[json length] + 1];
++    [line appendData:json];
++    const char nl = '\n';
++    [line appendBytes:&nl length:1];
++    write_all_fd(fd, (const char *)[line bytes], [line length]);
++}
++
++static void send_error_response(int fd, const char *err_msg)
++{
++    send_json_response(fd, @{
++        @"ok": @NO,
++        @"error": err_msg ? @(err_msg) : @"error",
++    });
++}
++
++static uint64_t resolve_target_wid_locked(NSDictionary *req)
++{
++    id widObj = req[@"wid"];
++    if ([widObj isKindOfClass:[NSNumber class]])
++        return [widObj unsignedLongLongValue];
++    return g_auto.attached_wid;
++}
++
++static void handle_json_command(int fd, NSDictionary *req)
++{
++    id cmdObj = req[@"cmd"];
++    if (![cmdObj isKindOfClass:[NSString class]])
++    {
++        send_error_response(fd, "missing_cmd");
++        return;
++    }
++    NSString *cmd = (NSString *)cmdObj;
++
++    if ([cmd isEqualToString:@"ping"])
++    {
++        send_json_response(fd, @{
++            @"ok": @YES,
++            @"pid": @((int)getpid()),
++            @"process_name": @(g_auto.process_name),
++        });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"list_windows"])
++    {
++        struct auto_win_entry *copy = NULL;
++        size_t count = 0;
++
++        pthread_mutex_lock(&g_auto.lock);
++        count = g_auto.window_count;
++        if (count > 0)
++        {
++            copy = calloc(count, sizeof(*copy));
++            if (copy)
++                memcpy(copy, g_auto.windows, count * sizeof(*copy));
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        NSMutableArray *arr = [NSMutableArray arrayWithCapacity:count];
++        if (copy)
++        {
++            int pid = (int)getpid();
++            NSString *procName = @(g_auto.process_name);
++            for (size_t i = 0; i < count; i++)
++            {
++                const struct auto_win_entry *e = &copy[i];
++                [arr addObject:@{
++                    @"wid": @(e->wid),
++                    @"cg_wid": @(e->cg_wid),
++                    @"title": @(e->title),
++                    @"process_name": procName,
++                    @"pid": @(pid),
++                    @"frame_x": @(e->frame_x),
++                    @"frame_y": @(e->frame_y),
++                    @"frame_w": @(e->frame_w),
++                    @"frame_h": @(e->frame_h),
++                    @"client_x": @(e->client_x),
++                    @"client_y": @(e->client_y),
++                    @"client_w": @(e->client_w),
++                    @"client_h": @(e->client_h),
++                    @"backing_scale": @(e->backing_scale),
++                    @"retina_on": @(e->retina_on),
++                    @"visible": @(e->visible),
++                    @"focused": @(e->focused),
++                }];
++            }
++            free(copy);
++        }
++
++        send_json_response(fd, @{
++            @"ok": @YES,
++            @"windows": arr,
++        });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"attach"])
++    {
++        id widObj = req[@"wid"];
++        if (![widObj isKindOfClass:[NSNumber class]])
++        {
++            send_error_response(fd, "missing_wid");
++            return;
++        }
++        uint64_t wid = [widObj unsignedLongLongValue];
++        bool vfocus = [req[@"virtual_focus"] isKindOfClass:[NSNumber class]] ? [req[@"virtual_focus"] boolValue] : true;
++        bool vcursor = [req[@"virtual_cursor"] isKindOfClass:[NSNumber class]] ? [req[@"virtual_cursor"] boolValue] : true;
++        bool block_phys = [req[@"block_physical_input"] isKindOfClass:[NSNumber class]] ? [req[@"block_physical_input"] boolValue] : true;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t prev_wid = g_auto.attached_wid;
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (prev_wid && prev_wid != wid)
++            automation_release_all_and_detach();
++
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++
++        pthread_mutex_lock(&g_auto.lock);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx < 0 || !g_auto.windows[idx].window || !g_auto.windows[idx].queue)
++        {
++            pthread_mutex_unlock(&g_auto.lock);
++            send_error_response(fd, "window_not_found");
++            return;
++        }
++        const struct auto_win_entry *e = &g_auto.windows[idx];
++        double scale = e->retina_on ? 2.0 : 1.0;
++        g_auto.attached_wid = wid;
++        g_auto.attached_window = e->window;
++        g_auto.last_virtual_x = e->wine_origin_x + (e->client_w * scale) * 0.5;
++        g_auto.last_virtual_y = e->wine_origin_y + (e->client_h * scale) * 0.5;
++        win = [e->window retain];
++        q = [e->queue retain];
++        pthread_mutex_unlock(&g_auto.lock);
++
++        atomic_store(&g_auto.virtual_focus, vfocus);
++        atomic_store(&g_auto.virtual_cursor, vcursor);
++        atomic_store(&g_auto.block_physical_input, block_phys);
++
++        if (vcursor)
++        {
++            OnMainThreadAsync(^{
++                [[WineApplicationController sharedController] stopClippingCursor];
++            });
++        }
++
++        if (vfocus)
++        {
++            macdrv_event *ev = macdrv_create_event(AUTOMATION_ENSURE_FOCUS, win);
++            [q postEvent:ev];
++            macdrv_release_event(ev);
++        }
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"detach"])
++    {
++        automation_release_all_and_detach();
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"mouse_move"])
++    {
++        id xObj = req[@"x"];
++        id yObj = req[@"y"];
++        if (![xObj isKindOfClass:[NSNumber class]] || ![yObj isKindOfClass:[NSNumber class]])
++        {
++            send_error_response(fd, "missing_xy");
++            return;
++        }
++
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++        int wx = 0, wy = 0;
++        bool drag = false;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t wid = resolve_target_wid_locked(req);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++        {
++            const struct auto_win_entry *e = &g_auto.windows[idx];
++            g_auto.last_virtual_x = e->wine_origin_x + [xObj doubleValue];
++            g_auto.last_virtual_y = e->wine_origin_y + [yObj doubleValue];
++            wx = (int)lround(g_auto.last_virtual_x);
++            wy = (int)lround(g_auto.last_virtual_y);
++            drag = (g_auto.pressed_mouse_mask != 0);
++            win = [e->window retain];
++            q = [e->queue retain];
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (!win || !q)
++        {
++            [q release];
++            [win release];
++            send_error_response(fd, "not_attached");
++            return;
++        }
++
++        macdrv_event *ev = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, win);
++        ev->deliver = 1;
++        ev->mouse_moved.x = wx;
++        ev->mouse_moved.y = wy;
++        ev->mouse_moved.drag = drag;
++        ev->mouse_moved.time_ms = automation_now_tick_ms();
++        [q postEvent:ev];
++        macdrv_release_event(ev);
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"mouse_move_rel"])
++    {
++        id dxObj = req[@"dx"];
++        id dyObj = req[@"dy"];
++        if (![dxObj isKindOfClass:[NSNumber class]] || ![dyObj isKindOfClass:[NSNumber class]])
++        {
++            send_error_response(fd, "missing_dxdy");
++            return;
++        }
++
++        int dx = [dxObj intValue];
++        int dy = [dyObj intValue];
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++        bool drag = false;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t wid = resolve_target_wid_locked(req);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++        {
++            drag = (g_auto.pressed_mouse_mask != 0);
++            win = [g_auto.windows[idx].window retain];
++            q = [g_auto.windows[idx].queue retain];
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (!win || !q)
++        {
++            [q release];
++            [win release];
++            send_error_response(fd, "not_attached");
++            return;
++        }
++
++        macdrv_event *ev = macdrv_create_event(MOUSE_MOVED_RELATIVE, win);
++        ev->deliver = 1;
++        ev->mouse_moved.x = dx;
++        ev->mouse_moved.y = dy;
++        ev->mouse_moved.drag = drag;
++        ev->mouse_moved.time_ms = automation_now_tick_ms();
++        [q postEvent:ev];
++        macdrv_release_event(ev);
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"mouse_down"] || [cmd isEqualToString:@"mouse_up"])
++    {
++        bool pressed = [cmd isEqualToString:@"mouse_down"];
++        int button = [req[@"button"] isKindOfClass:[NSNumber class]] ? [req[@"button"] intValue] : 0;
++        if (button < 0 || button > 4)
++        {
++            send_error_response(fd, "invalid_button");
++            return;
++        }
++
++        id xObj = req[@"x"];
++        id yObj = req[@"y"];
++        bool hasXY = [xObj isKindOfClass:[NSNumber class]] && [yObj isKindOfClass:[NSNumber class]];
++
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++        int wx = 0, wy = 0;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t wid = resolve_target_wid_locked(req);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++        {
++            const struct auto_win_entry *e = &g_auto.windows[idx];
++            if (hasXY)
++            {
++                g_auto.last_virtual_x = e->wine_origin_x + [xObj doubleValue];
++                g_auto.last_virtual_y = e->wine_origin_y + [yObj doubleValue];
++            }
++            wx = (int)lround(g_auto.last_virtual_x);
++            wy = (int)lround(g_auto.last_virtual_y);
++            if (pressed)
++            {
++                g_auto.pressed_mouse_mask |= (1u << button);
++                g_auto.last_input_wid = wid;
++            }
++            else
++                g_auto.pressed_mouse_mask &= ~(1u << button);
++            win = [e->window retain];
++            q = [e->queue retain];
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (!win || !q)
++        {
++            [q release];
++            [win release];
++            send_error_response(fd, "not_attached");
++            return;
++        }
++
++        macdrv_event *ev = macdrv_create_event(MOUSE_BUTTON, win);
++        ev->mouse_button.button = button;
++        ev->mouse_button.pressed = pressed;
++        ev->mouse_button.x = wx;
++        ev->mouse_button.y = wy;
++        ev->mouse_button.time_ms = automation_now_tick_ms();
++        [q postEvent:ev];
++        macdrv_release_event(ev);
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"mouse_scroll"])
++    {
++        int dx = [req[@"dx"] isKindOfClass:[NSNumber class]] ? [req[@"dx"] intValue] : 0;
++        int dy = [req[@"dy"] isKindOfClass:[NSNumber class]] ? [req[@"dy"] intValue] : 0;
++        id xObj = req[@"x"];
++        id yObj = req[@"y"];
++        bool hasXY = [xObj isKindOfClass:[NSNumber class]] && [yObj isKindOfClass:[NSNumber class]];
++
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++        int wx = 0, wy = 0;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t wid = resolve_target_wid_locked(req);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++        {
++            const struct auto_win_entry *e = &g_auto.windows[idx];
++            if (hasXY)
++            {
++                g_auto.last_virtual_x = e->wine_origin_x + [xObj doubleValue];
++                g_auto.last_virtual_y = e->wine_origin_y + [yObj doubleValue];
++            }
++            wx = (int)lround(g_auto.last_virtual_x);
++            wy = (int)lround(g_auto.last_virtual_y);
++            win = [e->window retain];
++            q = [e->queue retain];
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (!win || !q)
++        {
++            [q release];
++            [win release];
++            send_error_response(fd, "not_attached");
++            return;
++        }
++
++        macdrv_event *ev = macdrv_create_event(MOUSE_SCROLL, win);
++        ev->mouse_scroll.x_scroll = dx;
++        ev->mouse_scroll.y_scroll = dy;
++        ev->mouse_scroll.x = wx;
++        ev->mouse_scroll.y = wy;
++        ev->mouse_scroll.time_ms = automation_now_tick_ms();
++        [q postEvent:ev];
++        macdrv_release_event(ev);
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    if ([cmd isEqualToString:@"key_down"] || [cmd isEqualToString:@"key_up"])
++    {
++        bool pressed = [cmd isEqualToString:@"key_down"];
++        id vkObj = req[@"vk"];
++        if (![vkObj isKindOfClass:[NSNumber class]])
++        {
++            send_error_response(fd, "missing_vk");
++            return;
++        }
++        int raw_vk = [vkObj intValue];
++        if (raw_vk <= 0 || raw_vk >= 255)
++        {
++            send_error_response(fd, "invalid_vk");
++            return;
++        }
++        unsigned int vk = automation_normalize_vk((unsigned int)raw_vk);
++
++        WineWindow *win = nil;
++        WineEventQueue *q = nil;
++
++        pthread_mutex_lock(&g_auto.lock);
++        uint64_t wid = resolve_target_wid_locked(req);
++        int idx = automation_find_index_by_wid_locked(wid);
++        if (idx >= 0 && g_auto.windows[idx].window && g_auto.windows[idx].queue)
++        {
++            automation_set_vkey_pressed_locked(vk, pressed);
++            if (pressed)
++                g_auto.last_input_wid = wid;
++            win = [g_auto.windows[idx].window retain];
++            q = [g_auto.windows[idx].queue retain];
++        }
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (!win || !q)
++        {
++            [q release];
++            [win release];
++            send_error_response(fd, "not_attached");
++            return;
++        }
++
++        macdrv_event *ev = macdrv_create_event(AUTOMATION_KEY, win);
++        ev->automation_key.vkey = vk;
++        ev->automation_key.pressed = pressed;
++        ev->automation_key.time_ms = automation_now_tick_ms();
++        [q postEvent:ev];
++        macdrv_release_event(ev);
++
++        [q release];
++        [win release];
++        send_json_response(fd, @{ @"ok": @YES });
++        return;
++    }
++
++    send_error_response(fd, "unknown_cmd");
++}
++
++static void process_line(int fd, const char *line, size_t len)
++{
++    @autoreleasepool
++    {
++        if (len == 0)
++            return;
++        NSData *data = [NSData dataWithBytesNoCopy:(void *)line length:len freeWhenDone:NO];
++        NSError *err = nil;
++        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
++        if (![obj isKindOfClass:[NSDictionary class]])
++        {
++            send_error_response(fd, "invalid_json");
++            return;
++        }
++        handle_json_command(fd, (NSDictionary *)obj);
++    }
++}
++
++static void *automation_thread_proc(void *arg)
++{
++    (void)arg;
++    char *linebuf = malloc(AUTOMATION_MAX_LINE);
++    size_t linelen = 0;
++
++    if (!linebuf)
++        return NULL;
++
++    while (!atomic_load(&g_auto.shutting_down))
++    {
++        struct pollfd pfds[3];
++        nfds_t nfds = 0;
++        int lfd, cfd, wfd;
++
++        pthread_mutex_lock(&g_auto.lock);
++        lfd = g_auto.listen_fd;
++        cfd = g_auto.client_fd;
++        wfd = g_auto.wake_fds[0];
++        pthread_mutex_unlock(&g_auto.lock);
++
++        if (lfd < 0)
++            break;
++
++        pfds[nfds++] = (struct pollfd){ .fd = lfd, .events = POLLIN };
++        int c_idx = -1, w_idx = -1;
++        if (cfd >= 0)
++        {
++            c_idx = (int)nfds;
++            pfds[nfds++] = (struct pollfd){ .fd = cfd, .events = POLLIN };
++        }
++        if (wfd >= 0)
++        {
++            w_idx = (int)nfds;
++            pfds[nfds++] = (struct pollfd){ .fd = wfd, .events = POLLIN };
++        }
++
++        int rc = poll(pfds, nfds, -1);
++        if (rc < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            break;
++        }
++
++        if (w_idx >= 0 && (pfds[w_idx].revents & (POLLIN | POLLHUP | POLLERR)))
++            break;
++
++        if (pfds[0].revents & POLLIN)
++        {
++            int new_fd = accept(lfd, NULL, NULL);
++            if (new_fd >= 0)
++            {
++                int one = 1;
++                setsockopt(new_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++                fcntl(new_fd, F_SETFD, FD_CLOEXEC);
++
++                pthread_mutex_lock(&g_auto.lock);
++                bool busy = (g_auto.client_fd >= 0);
++                if (!busy)
++                {
++                    g_auto.client_fd = new_fd;
++                    linelen = 0;
++                }
++                pthread_mutex_unlock(&g_auto.lock);
++
++                if (busy)
++                {
++                    static const char busy_msg[] = "{\"ok\":false,\"error\":\"busy\"}\n";
++                    write_all_fd(new_fd, busy_msg, sizeof(busy_msg) - 1);
++                    close(new_fd);
++                }
++            }
++        }
++
++        if (c_idx >= 0 && cfd >= 0)
++        {
++            short rev = pfds[c_idx].revents;
++            bool close_client = false;
++
++            if (rev & POLLIN)
++            {
++                char rbuf[4096];
++                ssize_t n = read(cfd, rbuf, sizeof(rbuf));
++                if (n > 0)
++                {
++                    for (ssize_t i = 0; i < n; i++)
++                    {
++                        char ch = rbuf[i];
++                        if (ch == '\n')
++                        {
++                            if (linelen > 0 && linebuf[linelen - 1] == '\r')
++                                linelen--;
++                            process_line(cfd, linebuf, linelen);
++                            linelen = 0;
++                        }
++                        else if (linelen < AUTOMATION_MAX_LINE)
++                        {
++                            linebuf[linelen++] = ch;
++                        }
++                        else
++                        {
++                            send_error_response(cfd, "line_too_long");
++                            close_client = true;
++                            break;
++                        }
++                    }
++                }
++                else if (n == 0 || (errno != EINTR && errno != EAGAIN))
++                {
++                    close_client = true;
++                }
++            }
++            if (rev & (POLLHUP | POLLERR | POLLNVAL))
++                close_client = true;
++
++            if (close_client)
++            {
++                pthread_mutex_lock(&g_auto.lock);
++                if (g_auto.client_fd == cfd)
++                    g_auto.client_fd = -1;
++                pthread_mutex_unlock(&g_auto.lock);
++                close(cfd);
++                linelen = 0;
++                automation_release_all_and_detach();
++            }
++        }
++    }
++
++    free(linebuf);
++    return NULL;
++}
++
++void macdrv_automation_init(const char *exe_name, unsigned long long tickcount)
++{
++    const char *dir = getenv("FINEWINE_AUTOMATION_DIR");
++    if (!dir || !dir[0])
++        return;
++
++    const char *exes = getenv("FINEWINE_AUTOMATION_EXES");
++    if (!automation_exe_allowed(exes, exe_name))
++        return;
++
++    struct stat st;
++    if (lstat(dir, &st) != 0)
++    {
++        if (errno == ENOENT)
++        {
++            if (mkdir(dir, 0700) != 0 && errno != EEXIST)
++                return;
++            if (lstat(dir, &st) != 0)
++                return;
++        }
++        else
++            return;
++    }
++
++    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
++        return;
++    if (st.st_uid != geteuid())
++        return;
++    if ((st.st_mode & 0777) != 0700)
++        return;
++
++    char tmp_path[sizeof(g_auto.sock_path)];
++    int len = snprintf(tmp_path, sizeof(tmp_path), "%s/winemac-%d.sock", dir, (int)getpid());
++    if (len < 0 || (size_t)len >= sizeof(tmp_path))
++        return;
++
++    uint64_t uptime_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
++
++    pthread_mutex_lock(&g_auto.lock);
++    strlcpy(g_auto.sock_path, tmp_path, sizeof(g_auto.sock_path));
++    strlcpy(g_auto.process_name, exe_name ? exe_name : "", sizeof(g_auto.process_name));
++    g_auto.uptime_to_tick_ms = (int64_t)tickcount - (int64_t)uptime_ms;
++    atomic_store(&g_auto.enabled, true);
++    pthread_mutex_unlock(&g_auto.lock);
++}
++
++void macdrv_automation_ensure_started(void)
++{
++    if (!atomic_load(&g_auto.enabled) || atomic_load(&g_auto.shutting_down))
++        return;
++
++    pthread_mutex_lock(&g_auto.lock);
++    if (g_auto.started || g_auto.shutting_down)
++    {
++        pthread_mutex_unlock(&g_auto.lock);
++        return;
++    }
++
++    if (pipe(g_auto.wake_fds) == 0)
++    {
++        fcntl(g_auto.wake_fds[0], F_SETFD, FD_CLOEXEC);
++        fcntl(g_auto.wake_fds[0], F_SETFL, O_NONBLOCK);
++        fcntl(g_auto.wake_fds[1], F_SETFD, FD_CLOEXEC);
++        fcntl(g_auto.wake_fds[1], F_SETFL, O_NONBLOCK);
++    }
++
++    unlink(g_auto.sock_path);
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0)
++    {
++        pthread_mutex_unlock(&g_auto.lock);
++        return;
++    }
++    fcntl(fd, F_SETFD, FD_CLOEXEC);
++
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strlcpy(addr.sun_path, g_auto.sock_path, sizeof(addr.sun_path));
++
++    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
++        chmod(g_auto.sock_path, 0600) != 0 ||
++        listen(fd, 4) != 0)
++    {
++        close(fd);
++        unlink(g_auto.sock_path);
++        pthread_mutex_unlock(&g_auto.lock);
++        return;
++    }
++
++    g_auto.listen_fd = fd;
++    g_auto.started = true;
++    pthread_mutex_unlock(&g_auto.lock);
++
++    atexit(automation_shutdown);
++
++    pthread_t tid;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    if (pthread_create(&tid, &attr, automation_thread_proc, NULL) != 0)
++    {
++        pthread_attr_destroy(&attr);
++        automation_shutdown();
++        return;
++    }
++    pthread_attr_destroy(&attr);
++}
++
++static void fill_snapshot_fields(WineWindow *window, struct auto_win_entry *dst)
++{
++    NSRect rawFrame = [window wine_fractionalFrame];
++    NSRect f = rawFrame;
++    NSRect c = [window contentRectForFrameRect:rawFrame];
++    WineApplicationController *controller = [WineApplicationController sharedController];
++
++    [controller flipRect:&f];
++    [controller flipRect:&c];
++
++    CGPoint wineOrigin = cgpoint_win_from_mac(NSPointToCGPoint(c.origin));
++    NSInteger winNum = [window windowNumber];
++    NSString *nsTitle = [window title] ?: @"";
++    char titleBuf[sizeof(dst->title)];
++    if (![nsTitle getCString:titleBuf maxLength:sizeof(titleBuf) encoding:NSUTF8StringEncoding])
++    {
++        const char *u = [nsTitle UTF8String];
++        strlcpy(titleBuf, u ? u : "", sizeof(titleBuf));
++    }
++
++    dst->cg_wid = (winNum > 0) ? (uint32_t)winNum : 0;
++    strlcpy(dst->title, titleBuf, sizeof(dst->title));
++    dst->frame_x = f.origin.x;
++    dst->frame_y = f.origin.y;
++    dst->frame_w = f.size.width;
++    dst->frame_h = f.size.height;
++    dst->client_x = c.origin.x;
++    dst->client_y = c.origin.y;
++    dst->client_w = c.size.width;
++    dst->client_h = c.size.height;
++    dst->wine_origin_x = wineOrigin.x;
++    dst->wine_origin_y = wineOrigin.y;
++    dst->backing_scale = (double)[window backingScaleFactor];
++    dst->retina_on = retina_on;
++    dst->visible = ([window isVisible] && ![window isMiniaturized]);
++    dst->focused = ([NSApp isActive] && [window isKeyWindow]);
++}
++
++void macdrv_automation_register_window(WineWindow *window)
++{
++    if (!atomic_load(&g_auto.enabled) || !window)
++        return;
++
++    struct auto_win_entry snap;
++    memset(&snap, 0, sizeof(snap));
++    fill_snapshot_fields(window, &snap);
++
++    pthread_mutex_lock(&g_auto.lock);
++    int existing = automation_find_index_by_window_locked(window);
++    if (existing >= 0)
++    {
++        uint64_t wid = g_auto.windows[existing].wid;
++        WineEventQueue *q = g_auto.windows[existing].queue;
++        snap.wid = wid;
++        snap.window = window;
++        snap.queue = q;
++        g_auto.windows[existing] = snap;
++        pthread_mutex_unlock(&g_auto.lock);
++        return;
++    }
++
++    if (g_auto.window_count == g_auto.window_cap)
++    {
++        size_t new_cap = g_auto.window_cap ? g_auto.window_cap * 2 : 16;
++        struct auto_win_entry *new_arr = realloc(g_auto.windows, new_cap * sizeof(*new_arr));
++        if (!new_arr)
++        {
++            pthread_mutex_unlock(&g_auto.lock);
++            return;
++        }
++        g_auto.windows = new_arr;
++        g_auto.window_cap = new_cap;
++    }
++
++    snap.wid = g_auto.next_wid++;
++    snap.window = window;
++    snap.queue = [window.queue retain];
++    g_auto.windows[g_auto.window_count++] = snap;
++    pthread_mutex_unlock(&g_auto.lock);
++}
++
++void macdrv_automation_unregister_window(WineWindow *window)
++{
++    if (!atomic_load(&g_auto.enabled) || !window)
++        return;
++
++    bool was_attached = false;
++    WineEventQueue *q_to_release = nil;
++
++    pthread_mutex_lock(&g_auto.lock);
++    int idx = automation_find_index_by_window_locked(window);
++    if (idx >= 0)
++    {
++        if (g_auto.windows[idx].wid == g_auto.attached_wid ||
++            g_auto.windows[idx].window == g_auto.attached_window)
++        {
++            was_attached = true;
++            g_auto.attached_wid = 0;
++            g_auto.attached_window = NULL;
++            g_auto.last_input_wid = 0;
++            g_auto.pressed_mouse_mask = 0;
++            memset(g_auto.pressed_vkeys, 0, sizeof(g_auto.pressed_vkeys));
++        }
++        q_to_release = g_auto.windows[idx].queue;
++        if ((size_t)idx + 1 < g_auto.window_count)
++        {
++            memmove(&g_auto.windows[idx], &g_auto.windows[idx + 1],
++                    (g_auto.window_count - (size_t)idx - 1) * sizeof(*g_auto.windows));
++        }
++        g_auto.window_count--;
++    }
++    pthread_mutex_unlock(&g_auto.lock);
++
++    if (was_attached)
++    {
++        atomic_store(&g_auto.virtual_focus, false);
++        atomic_store(&g_auto.virtual_cursor, false);
++        atomic_store(&g_auto.block_physical_input, false);
++    }
++
++    [q_to_release release];
++}
++
++void macdrv_automation_sync_window(WineWindow *window)
++{
++    if (!atomic_load(&g_auto.enabled) || !window)
++        return;
++
++    struct auto_win_entry snap;
++    memset(&snap, 0, sizeof(snap));
++    fill_snapshot_fields(window, &snap);
++
++    pthread_mutex_lock(&g_auto.lock);
++    int idx = automation_find_index_by_window_locked(window);
++    if (idx >= 0)
++    {
++        snap.wid = g_auto.windows[idx].wid;
++        snap.window = g_auto.windows[idx].window;
++        snap.queue = g_auto.windows[idx].queue;
++        g_auto.windows[idx] = snap;
++    }
++    pthread_mutex_unlock(&g_auto.lock);
++}
++
++void macdrv_automation_sync_all_windows(void)
++{
++    if (!atomic_load(&g_auto.enabled))
++        return;
++
++    WineWindow *stack_wins[64];
++    WineWindow **local_wins = stack_wins;
++    size_t count = 0;
++
++    pthread_mutex_lock(&g_auto.lock);
++    count = g_auto.window_count;
++    if (count > 64)
++    {
++        local_wins = malloc(count * sizeof(*local_wins));
++        if (!local_wins)
++        {
++            local_wins = stack_wins;
++            count = 64;
++        }
++    }
++    for (size_t i = 0; i < count; i++)
++        local_wins[i] = [g_auto.windows[i].window retain];
++    pthread_mutex_unlock(&g_auto.lock);
++
++    for (size_t i = 0; i < count; i++)
++    {
++        macdrv_automation_sync_window(local_wins[i]);
++        [local_wins[i] release];
++    }
++    if (local_wins != stack_wins)
++        free(local_wins);
++}
++
++bool macdrv_automation_is_virtual_focus_active(void)
++{
++    return atomic_load(&g_auto.virtual_focus);
++}
++
++bool macdrv_automation_is_virtual_focus_window(macdrv_window w)
++{
++    (void)w;
++    return atomic_load(&g_auto.virtual_focus);
++}
++
++bool macdrv_automation_is_virtual_cursor(void)
++{
++    return atomic_load(&g_auto.virtual_cursor);
++}
++
++bool macdrv_automation_should_block_physical_window(WineWindow *window)
++{
++    return window != nil && atomic_load(&g_auto.block_physical_input);
++}
++
++__attribute__((destructor))
++static void automation_library_dtor(void)
++{
++    automation_shutdown();
++}
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index ffb7c6a..fd300e7 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -30,6 +30,7 @@
+ 
+ #include "macdrv_cocoa.h"
+ #import "cocoa_app.h"
++#import "cocoa_automation.h"
+ #import "cocoa_event.h"
+ #import "cocoa_opengl.h"
+ #import "d3dmetal_objc.h" /* CW HACK 22435 */
+@@ -1092,6 +1093,10 @@ + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)w
+ 
+         [window setFrameAndWineFrame:[window frameRectForContentRect:window_frame]];
+ 
++        macdrv_automation_register_window(window);
++        macdrv_automation_ensure_started();
++        macdrv_automation_sync_window(window);
++
+         return window;
+     }
+ 
+@@ -1740,7 +1745,13 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+             WineWindow* parent;
+             WineWindow* child;
+ 
+-            [controller transformProcessToForeground:!self.preventsAppActivation];
++            if (macdrv_automation_is_virtual_focus_active())
++            {
++                [controller transformProcessToForeground:NO];
++                activate = NO;
++            }
++            else
++                [controller transformProcessToForeground:!self.preventsAppActivation];
+             if ([NSApp isHidden])
+                 [NSApp unhide:nil];
+             wasVisible = [self isVisible];
+@@ -1848,6 +1859,8 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+ 
+             if (![self isExcludedFromWindowsMenu])
+                 [NSApp addWindowsItem:self title:[self title] filename:NO];
++
++            macdrv_automation_sync_window(self);
+         }
+     }
+ 
+@@ -1898,6 +1911,8 @@ - (void) doOrderOut
+         savedVisibleState = FALSE;
+         if (wasVisible && wasOnActiveSpace && fullscreen)
+             [controller updateFullscreenWindows];
++
++        macdrv_automation_sync_window(self);
+         [controller adjustWindowLevels];
+         [NSApp removeWindowsItem:self];
+ 
+@@ -1951,6 +1966,7 @@ - (void) setFrameAndWineFrame:(NSRect)frame
+             fabsf(wineFrame.size.height - roundedWineFrame.size.height) >= 1)
+             roundedWineFrame = wineFrame;
+ #endif
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void) setFrameFromWine:(NSRect)contentRect
+@@ -2109,6 +2125,9 @@ - (void) setShape:(CGPathRef)newShape
+ 
+     - (void) makeFocused:(BOOL)activate
+     {
++        if (macdrv_automation_is_virtual_focus_window((macdrv_window)self))
++            return;
++
+         if (activate)
+         {
+             WineApplicationController *controller = [WineApplicationController sharedController];
+@@ -2551,7 +2570,12 @@ - (void) sendEvent:(NSEvent*)event
+            views.  We want to bypass that feature, so directly route key-down
+            events to -keyDown:. */
+         if (type == NSEventTypeKeyDown)
++        {
++            if (macdrv_automation_should_block_physical_window(self) &&
++                !([event modifierFlags] & NSEventModifierFlagCommand))
++                return;
+             [[self firstResponder] keyDown:event];
++        }
+         else
+         {
+             if (!draggingPhase && maximized && ![self isMovable] &&
+@@ -2848,6 +2872,7 @@ - (void) setRetinaMode:(BOOL)mode
+         ignore_windowResize = TRUE;
+         [self setFrameAndWineFrame:frame];
+         ignore_windowResize = FALSE;
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void) setMask:(CGRect)rect
+@@ -2903,6 +2928,10 @@ - (void) setMask:(CGRect)rect
+      */
+     - (void) keyDown:(NSEvent *)theEvent
+     {
++        if (macdrv_automation_should_block_physical_window(self) &&
++            !([theEvent modifierFlags] & NSEventModifierFlagCommand))
++            return;
++
+         if ([theEvent isARepeat])
+         {
+             if (!allowKeyRepeats)
+@@ -2916,6 +2945,9 @@ - (void) keyDown:(NSEvent *)theEvent
+ 
+     - (void) flagsChanged:(NSEvent *)theEvent
+     {
++        if (macdrv_automation_should_block_physical_window(self))
++            return;
++
+         static const struct {
+             NSUInteger  mask;
+             uint16_t    keycode;
+@@ -3036,6 +3068,7 @@ - (void)windowDidBecomeKey:(NSNotification *)notification
+         /* CrossOver Hack #18896: don't return here based on causing_becomeKeyWindow */
+ 
+         [controller windowGotFocus:self];
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void) windowDidChangeOcclusionState:(NSNotification*)notification
+@@ -3065,7 +3098,7 @@ - (void)windowDidDeminiaturize:(NSNotification *)notification
+         if (![self parentWindow])
+             [self postBroughtForwardEvent];
+ 
+-        if (!self.disabled && !self.noForeground)
++        if (!self.disabled && !self.noForeground && !macdrv_automation_is_virtual_focus_window((macdrv_window)self))
+         {
+             causing_becomeKeyWindow = self;
+             [self makeKeyWindow];
+@@ -3075,6 +3108,7 @@ - (void)windowDidDeminiaturize:(NSNotification *)notification
+ 
+         [self windowDidResize:notification];
+         [self checkWineDisplayLink];
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void) windowDidEndLiveResize:(NSNotification *)notification
+@@ -3132,6 +3166,7 @@ - (void)windowDidMiniaturize:(NSNotification *)notification
+         event = macdrv_create_event(WINDOW_DID_MINIMIZE, self);
+         [queue postEvent:event];
+         macdrv_release_event(event);
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void)windowDidMove:(NSNotification *)notification
+@@ -3143,6 +3178,9 @@ - (void)windowDidResignKey:(NSNotification *)notification
+     {
+         macdrv_event* event;
+ 
++        macdrv_automation_sync_window(self);
++        if (macdrv_automation_is_virtual_focus_window((macdrv_window)self)) return;
++
+         if (causing_becomeKeyWindow) return;
+         if ([[WineApplicationController sharedController] temporarilyIgnoreResignEventsForDialog]) return;
+ 
+@@ -3179,6 +3217,7 @@ - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSi
+ 
+         [[[self contentView] inputContext] invalidateCharacterCoordinates];
+         [self updateFullscreen];
++        macdrv_automation_sync_window(self);
+     }
+ 
+     - (void)windowDidResize:(NSNotification *)notification
+@@ -3493,6 +3532,7 @@ void macdrv_destroy_cocoa_window(macdrv_window w)
+         window.closing = TRUE;
+         [window doOrderOut];
+         [window close];
++        macdrv_automation_unregister_window(window);
+     });
+     [window.queue discardEventsMatchingMask:-1 forWindow:window];
+     [window release];
+@@ -3561,6 +3601,7 @@ void macdrv_set_cocoa_window_title(macdrv_window w, const unsigned short* title,
+         [window setTitle:titleString];
+         if ([window isOrderedIn] && ![window isExcludedFromWindowsMenu])
+             [NSApp changeWindowsItem:window title:titleString filename:NO];
++        macdrv_automation_sync_window(window);
+     });
+ }
+ }
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index d9ae30b..8bf0807 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -46,6 +46,8 @@ static const char *dbgstr_event(int type)
+         "APP_ACTIVATED",
+         "APP_DEACTIVATED",
+         "APP_QUIT_REQUESTED",
++        "AUTOMATION_ENSURE_FOCUS",
++        "AUTOMATION_KEY",
+         "CLIENT_SURFACE_PRESENTED", /* CW HACK 22435 */
+         "DISPLAYS_CHANGED",
+         "EDIT_MENU_COMMAND", /* CrossOver Hack 10912: Mac Edit menu */
+@@ -102,6 +104,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
+     {
+         /* CrossOver Hack 10912: Mac Edit menu */
+         event_mask |= event_mask_for_type(EDIT_MENU_COMMAND);
++        event_mask |= event_mask_for_type(AUTOMATION_KEY);
+         event_mask |= event_mask_for_type(KEY_PRESS);
+         event_mask |= event_mask_for_type(KEY_RELEASE);
+         event_mask |= event_mask_for_type(KEYBOARD_CHANGED);
+@@ -124,6 +127,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
+         event_mask |= event_mask_for_type(APP_ACTIVATED);
+         event_mask |= event_mask_for_type(APP_DEACTIVATED);
+         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
++        event_mask |= event_mask_for_type(AUTOMATION_ENSURE_FOCUS);
+         event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED); /* CW HACK 22435 */
+         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
+         event_mask |= event_mask_for_type(IM_SET_TEXT);
+@@ -399,6 +403,12 @@ void macdrv_handle_event(const macdrv_event *event)
+     case APP_QUIT_REQUESTED:
+         macdrv_app_quit_requested(event);
+         break;
++    case AUTOMATION_ENSURE_FOCUS:
++        macdrv_automation_ensure_focus(hwnd);
++        break;
++    case AUTOMATION_KEY:
++        macdrv_automation_key_event(hwnd, event);
++        break;
+     case CLIENT_SURFACE_PRESENTED:    /* CW HACK 22435 */
+ 	macdrv_client_surface_presented(event);
+ 	break;
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 7b00fed..c4e2386 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1040,6 +1040,28 @@ static WORD vkey_to_scan(WORD vkey)
+     return 0;
+ }
+ 
++void macdrv_automation_key_event(HWND hwnd, const macdrv_event *event)
++{
++    WORD vkey = (WORD)event->automation_key.vkey;
++    WORD scan;
++    DWORD flags = 0;
++
++    switch (vkey)
++    {
++        case VK_SHIFT:   vkey = VK_LSHIFT; break;
++        case VK_CONTROL: vkey = VK_LCONTROL; break;
++        case VK_MENU:    vkey = VK_LMENU; break;
++    }
++
++    scan = vkey_to_scan(vkey);
++    if (!event->automation_key.pressed) flags |= KEYEVENTF_KEYUP;
++    if (scan & 0x100)                   flags |= KEYEVENTF_EXTENDEDKEY;
++
++    TRACE_(key)("automation hwnd %p vkey=0x%04x scan=0x%04x flags=0x%04x\n",
++                hwnd, vkey, scan, flags);
++    macdrv_send_keyboard_input(hwnd, vkey, scan & 0xff, flags, event->automation_key.time_ms);
++}
++
+ /***********************************************************************
+  *              macdrv_edit_menu_command
+  */
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 5735ff7..1d26ccc 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -255,6 +255,8 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+ extern void macdrv_edit_menu_command(const macdrv_event *event);
+ extern void macdrv_keyboard_changed(const macdrv_event *event);
+ extern void macdrv_key_event(HWND hwnd, const macdrv_event *event);
++extern void macdrv_automation_key_event(HWND hwnd, const macdrv_event *event);
++extern void macdrv_automation_ensure_focus(HWND hwnd);
+ extern void macdrv_hotkey_press(const macdrv_event *event);
+ extern HKL macdrv_get_hkl_from_source(TISInputSourceRef input_source);
+ 
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 477efe9..d16e4f4 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -293,6 +293,8 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+     APP_ACTIVATED,
+     APP_DEACTIVATED,
+     APP_QUIT_REQUESTED,
++    AUTOMATION_ENSURE_FOCUS,
++    AUTOMATION_KEY,
+     CLIENT_SURFACE_PRESENTED, /* CW HACK 22435 */
+     DISPLAYS_CHANGED,
+     EDIT_MENU_COMMAND, /* CrossOver Hack 10912: Mac Edit menu */
+@@ -346,6 +348,11 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+         struct {
+             int reason;
+         }                                           app_quit_requested;
++        struct {
++            unsigned int    vkey;
++            bool            pressed;
++            unsigned long   time_ms;
++        }                                           automation_key;
+         /* CW HACK 22435 */
+         struct {
+             void           *client_surface;
+@@ -614,4 +621,10 @@ extern void macdrv_get_input_source_info(CFDataRef* uchr,CGEventSourceKeyboardTy
+ extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
+ void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
+ 
++/* automation */
++extern void macdrv_automation_init(const char *exe_name, unsigned long long tickcount);
++extern bool macdrv_automation_is_virtual_focus_active(void);
++extern bool macdrv_automation_is_virtual_focus_window(macdrv_window w);
++extern bool macdrv_automation_is_virtual_cursor(void);
++
+ #endif  /* __WINE_MACDRV_COCOA_H */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 56e7a77..a7da673 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -460,6 +460,25 @@ static NTSTATUS macdrv_init(void *arg)
+     setup_options();
+     load_strings(params->strings);
+ 
++    {
++        WCHAR *appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++        char exe_utf8[256] = {0};
++        if (appname)
++        {
++            WCHAR *p;
++            CFStringRef str;
++            if ((p = wcsrchr(appname, '/'))) appname = p + 1;
++            if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
++            str = CFStringCreateWithCharacters(NULL, appname, lstrlenW(appname));
++            if (str)
++            {
++                CFStringGetCString(str, exe_utf8, sizeof(exe_utf8), kCFStringEncodingUTF8);
++                CFRelease(str);
++            }
++        }
++        macdrv_automation_init(exe_utf8, NtGetTickCount());
++    }
++
+     macdrv_err_on = ERR_ON(macdrv);
+     if (macdrv_start_cocoa_app(NtGetTickCount()))
+     {
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index c655f56..19c3771 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -666,6 +666,7 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
+ 
+     if (reset) return TRUE;
++    if (macdrv_automation_is_virtual_cursor()) return TRUE;
+ 
+     if (clip)
+     {
+@@ -690,6 +691,8 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
+     CGPoint pt;
+     BOOL ret;
+ 
++    if (macdrv_automation_is_virtual_cursor()) return TRUE;
++
+     ret = macdrv_get_cursor_position(&pt);
+     if (ret)
+     {
+@@ -839,7 +842,11 @@ done:
+  */
+ BOOL macdrv_SetCursorPos(INT x, INT y)
+ {
+-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
++    BOOL ret;
++
++    if (macdrv_automation_is_virtual_cursor()) return TRUE;
++
++    ret = macdrv_set_cursor_position(CGPointMake(x, y));
+     if (ret)
+         TRACE("warped to %d,%d\n", x, y);
+     else
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 741f7fd..f4bde4a 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -645,9 +645,12 @@ static void set_focus(HWND hwnd, BOOL raise)
+ 
+     if (data->cocoa_window && data->on_screen)
+     {
+-        BOOL activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
+-        /* Set Mac focus */
+-        macdrv_give_cocoa_window_focus(data->cocoa_window, activate);
++        if (!macdrv_automation_is_virtual_focus_window(data->cocoa_window))
++        {
++            BOOL activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
++            /* Set Mac focus */
++            macdrv_give_cocoa_window_focus(data->cocoa_window, activate);
++        }
+         activate_on_focus_time = 0;
+     }
+ 
+@@ -683,7 +686,7 @@ static void show_window(struct macdrv_win_data *data)
+     TRACE("win %p/%p below %p/%p above %p/%p\n",
+           data->hwnd, data->cocoa_window, prev, prev_window, next, next_window);
+ 
+-    if (!prev_window)
++    if (!prev_window && !macdrv_automation_is_virtual_focus_active())
+         activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
+     macdrv_order_cocoa_window(data->cocoa_window, prev_window, next_window, activate);
+     data->on_screen = TRUE;
+@@ -1866,6 +1869,7 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
+ void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
+ {
+     if (!hwnd) return;
++    if (macdrv_automation_is_virtual_focus_window(event->window)) return;
+ 
+     TRACE("win %p/%p fg %p\n", hwnd, event->window, NtUserGetForegroundWindow());
+ 
+@@ -1897,6 +1901,8 @@ void macdrv_app_activated(void)
+  */
+ void macdrv_app_deactivated(void)
+ {
++    if (macdrv_automation_is_virtual_focus_active()) return;
++
+     NtUserClipCursor(NULL);
+ 
+     if (get_active_window() == NtUserGetForegroundWindow())
+@@ -1906,6 +1912,13 @@ void macdrv_app_deactivated(void)
+     }
+ }
+ 
++void macdrv_automation_ensure_focus(HWND hwnd)
++{
++    if (!hwnd || !NtUserIsWindow(hwnd)) return;
++    if (hwnd != NtUserGetForegroundWindow())
++        NtUserSetForegroundWindowInternal(hwnd);
++}
++
+ 
+ /***********************************************************************
+  *              macdrv_window_maximize_requested
